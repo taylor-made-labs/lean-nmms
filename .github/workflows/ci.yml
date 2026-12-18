@@ -37,6 +37,8 @@ jobs:
           lake env lean tests/FixesDerivation.lean
           lake env lean tests/FixesGround.lean
           lake env lean tests/NmmsRules.lean
+          lake env lean tests/BookRules.lean
+          lake env lean tests/PossibilisticExamples.lean
           lake env lean tests/AllConstantsAxioms.lean | tee axioms.out
           grep -q 'FIXES_AXIOMS_OK' axioms.out
 
@@ -48,6 +50,9 @@ jobs:
 
       - name: NMMS rule regression tests (against the stdlib reference implementation)
         run: python3 -B -m unittest -v tests.test_nmms_rules
+
+      - name: Possibilistic weighted CLI tests
+        run: python3 -B -m unittest -v tests.test_possibilistic_cli
 
   differential:
     # Compares the built executable with pyNMMS 0.15.1 (pinned, hash-checked
