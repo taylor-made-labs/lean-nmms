@@ -2,12 +2,32 @@
 
 [![CI](https://github.com/taylor-made-labs/lean-nmms/actions/workflows/ci.yml/badge.svg)](https://github.com/taylor-made-labs/lean-nmms/actions/workflows/ci.yml)
 
-A zero-dependency Lean 4 formalization of the **NMMS** nonmonotonic sequent
-calculus (Hlobil & Brandom, *Reasons for Logic, Logic for Reasons*, Routledge
-2025): machine-checked soundness, completeness, and invertibility proofs; a
-verified decision procedure and proof/refutation certificate checkers; a graded
-possibilistic extension; and a differential test suite against
+**A machine-checked, zero-dependency Lean 4 rule checker for defeasible logic**
+(rules of thumb that can be overridden by exceptions). It formalizes Hlobil &
+Brandom's **NMMS** nonmonotonic sequent calculus (*Reasons for Logic, Logic for
+Reasons*, Routledge 2025), proves its decision procedure sound and complete,
+produces checkable proof and refutation certificates, supports exact rational
+confidence weights, and differential-tests against
 [pyNMMS](https://github.com/bradleypallen/pyNMMS).
+
+### Why this exists & who it's for
+
+Classical logic cannot cleanly model exceptions: once `bird → flies` holds,
+adding `penguin` cannot take it back. Nonmonotonic rule engines handle
+exceptions, but are notoriously subtle to implement without silently smuggling
+in classical shortcuts.
+
+- **Use `lean-nmms` if** you want a mathematically verified reference oracle
+  for exception-bearing rules (guardrail/policy verification, logic research,
+  differential-testing a faster solver, or checking untrusted proof/refutation
+  certificates in one linear pass).
+- **Don't use `lean-nmms` as-is if** you need a high-throughput solver for
+  thousands of rules or arithmetic constraints. The verified core intentionally
+  uses simple `List`-based sets without memoization to keep the Lean proofs
+  short and auditable (pair a fast certifying solver with this checker, or use
+  an ASP/SMT solver like `clingo`/`Z3` for large scale).
+
+### Assurance summary
 
 - **Zero dependencies (no Mathlib)** — pinned Lean 4.34.1 (`lean-toolchain`).
 - **Zero `sorry`, `admit`, `native_decide`, `extern`, or custom `axiom`** — all
@@ -26,24 +46,28 @@ Install [elan](https://github.com/leanprover/elan), then build the library and
 lake build
 ```
 
-Run three queries over standard input (`p ⇒ q` over `{p |~ q}`, `p, r ⇒ q`
-showing nonmonotonicity / failure of Weakening, and `p ⇒ p` over the empty base
-showing Containment is not assumed):
+Run three queries over standard input using one guarded rule (*"birds fly,
+unless penguin"*):
+1. `bird ⇒ flies` — **true** (the rule fires).
+2. `bird, penguin ⇒ flies` — **false** (the exception defeats the rule, and
+   `nmms-lean` returns a verified refutation).
+3. `bird ⇒ bird` over an empty rule base — **false** (even `A ⇒ A` is never
+   assumed unless explicitly supplied in the base).
 
 ```sh
 cat <<'EOF' | .lake/build/bin/nmms-lean
-{"id":"a","base":{"language":["p","q","r"],"consequences":[{"antecedent":["p"],"consequent":["q"],"robustness":{"kind":"exact"}}]},"antecedent":[{"atom":"p"}],"consequent":[{"atom":"q"}]}
-{"id":"b","base":{"language":["p","q","r"],"consequences":[{"antecedent":["p"],"consequent":["q"],"robustness":{"kind":"exact"}}]},"antecedent":[{"atom":"p"},{"atom":"r"}],"consequent":[{"atom":"q"}]}
-{"id":"c","base":{"language":["p"],"consequences":[]},"antecedent":[{"atom":"p"}],"consequent":[{"atom":"p"}]}
+{"id":"bird-flies","base":{"language":["bird","flies","penguin"],"consequences":[{"antecedent":["bird"],"consequent":["flies"],"robustness":{"kind":"guarded","unless":{"antecedent":["penguin"]}}}]},"antecedent":[{"atom":"bird"}],"consequent":[{"atom":"flies"}]}
+{"id":"penguin-exception","base":{"language":["bird","flies","penguin"],"consequences":[{"antecedent":["bird"],"consequent":["flies"],"robustness":{"kind":"guarded","unless":{"antecedent":["penguin"]}}}]},"antecedent":[{"atom":"bird"},{"atom":"penguin"}],"consequent":[{"atom":"flies"}]}
+{"id":"no-hidden-identity","base":{"language":["bird"],"consequences":[]},"antecedent":[{"atom":"bird"}],"consequent":[{"atom":"bird"}]}
 EOF
 ```
 
 Expected output:
 
 ```json
-{"cert_ok":null,"derivable":true,"id":"a","refute_len":null,"refute_ok":null}
-{"cert_ok":null,"derivable":false,"id":"b","refute_len":0,"refute_ok":true}
-{"cert_ok":null,"derivable":false,"id":"c","refute_len":0,"refute_ok":true}
+{"cert_ok":null,"derivable":true,"id":"bird-flies","refute_len":null,"refute_ok":null}
+{"cert_ok":null,"derivable":false,"id":"penguin-exception","refute_len":0,"refute_ok":true}
+{"cert_ok":null,"derivable":false,"id":"no-hidden-identity","refute_len":0,"refute_ok":true}
 ```
 
 ## What NMMS is
@@ -321,6 +345,12 @@ push and pull request.
   than complete.
 - Not attempted: failure of Cut as a theorem; proving pyNMMS's memo cache
   equal to uncached search (tested differentially only); a memoizing search.
+- **Performance & I/O tradeoffs (intentional for a verified reference oracle):**
+  The Lean core represents finite sets as plain `List String` without string
+  interning or memoization to keep proofs short and auditable, and `Main.lean`
+  reads `stdin` byte-by-byte (`Stream.read 1`) to enforce `--max-line-bytes`
+  without deadlocking interactive pipes or introducing C FFI (`extern`). For
+  high-throughput workloads, pair a faster certifying engine with this checker.
 - Unverified code: `Main.lean` and canonical JSON hashing (`LeanNmms/Wire.lean`,
   tested against Python `hashlib`/`json`).
 - No earlier mechanization of NMMS in Lean, Rocq, Isabelle, or Agda was found
