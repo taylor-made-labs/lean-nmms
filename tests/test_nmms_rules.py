@@ -35,6 +35,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from tests.build_support import ensure_build
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "difftest"))
 import nmms_reference as ref  # noqa: E402
@@ -43,6 +45,10 @@ EXE = Path(os.environ.get("NMMS_LEAN_EXE", ROOT / ".lake/build/bin/nmms-lean"))
 CASES = int(os.environ.get("NMMS_RULES_CASES", "1500"))
 BACKTRACK_MAX = 7
 CERT_MAX_BYTES = 1_000_000  # larger certificates are skipped (the line cap is 4 MiB)
+
+
+def setUpModule():
+    ensure_build()
 
 P, Q, R = {"atom": "p"}, {"atom": "q"}, {"atom": "r"}
 

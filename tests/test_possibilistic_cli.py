@@ -10,8 +10,14 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from tests.build_support import ensure_build
+
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("NMMS_LEAN_EXE", ROOT / ".lake/build/bin/nmms-lean"))
+
+
+def setUpModule():
+    ensure_build()
 
 
 def run(queries, timeout=120):

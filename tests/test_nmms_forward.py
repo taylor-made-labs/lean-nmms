@@ -30,11 +30,16 @@ import random
 import subprocess
 import unittest
 
+from tests.build_support import ensure_build
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("NMMS_LEAN_EXE", ROOT / ".lake/build/bin/nmms-lean"))
 TIMEOUT_SECONDS = 180
 MAX_FAILURE_EXAMPLES = 3
+
+
+def setUpModule():
+    ensure_build()
 
 # Immutable formula trees: ("atom", name), ("neg", A), or (connective, A, B).
 P, Q, R = ("atom", "p"), ("atom", "q"), ("atom", "r")

@@ -1,6 +1,6 @@
 /-
-  tests/PossibilisticExamples.lean — tracer N: the computed degree on the
-  same cases the Python tests in graph-nmms use (tests/test_possibilistic.py).
+  tests/PossibilisticExamples.lean — kernel-checked computed degree examples
+  matching tests/test_possibilistic_cli.py.
 
   `#eval` lines are evidence, not proofs; the `example ... := by decide`
   lines are kernel-checked computations of `derivableAt` and `degree?`.

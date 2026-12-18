@@ -7,8 +7,14 @@ import re
 import subprocess
 import unittest
 
+from tests.build_support import ensure_build, lake_command
+
 LEAN = Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("NMMS_LEAN_EXE", LEAN / ".lake/build/bin/nmms-lean"))
+
+
+def setUpModule():
+    ensure_build(require_lake=True)
 
 
 def canonical(value):
@@ -77,7 +83,7 @@ def code_only(text):
 
 class LeanAcceptance(unittest.TestCase):
     def lean(self, file):
-        proc = subprocess.run(["lake", "env", "lean", file], cwd=LEAN,
+        proc = subprocess.run([lake_command(), "env", "lean", file], cwd=LEAN,
                               text=True, capture_output=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc.stdout
@@ -96,7 +102,7 @@ class LeanAcceptance(unittest.TestCase):
 
     def test_compiled_project_proofs(self):
         proc = subprocess.run(
-            ["lake", "env", "leanchecker", "--verbose", "LeanNmms", "Main"],
+            [lake_command(), "env", "leanchecker", "--verbose", "LeanNmms", "Main"],
             cwd=LEAN, text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

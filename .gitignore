@@ -1,3 +1,5 @@
 .lake/
+.memsearch/
 __pycache__/
 *.pyc
+difftest/disagreements.jsonl

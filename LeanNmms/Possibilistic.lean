@@ -1,5 +1,5 @@
 /-
-  LeanNmms.Possibilistic — possibilistic NMMS (tracer N).
+  LeanNmms.Possibilistic — possibilistic NMMS.
 
   This module is the graded theory, named apart from the book's NMMS: the
   book's calculus (`Derivable`, LeanNmms.Calculus) is unchanged, and every
@@ -10,7 +10,7 @@
   scale with 0 and 1, and a sequent's *degree* is the largest threshold `t`
   at which the entries weighted `t` or more still derive it.
 
-  See docs/tracer-n.md for the state, the plan and the definition of done.
+  See docs/possibilistic-weights.md for the theorems and CLI format.
 
   Design decisions, with reasons:
 
@@ -21,7 +21,7 @@
     concrete, executable one. Antisymmetry is not assumed (unnormalised
     fractions compare equal both ways), so "the degree" is unique up to
     `≤` both ways, which is what `degree_sup_unique` states.
-  * The threshold `t` can be 0, as Taylor asked (30 Oct), and the cut `B_0`
+  * The threshold `t` can be 0, and the cut `B_0`
     is the whole base: an entry weighted 0 is in `B_0` and in no other cut
     (`cut_zero`). Because of that, the cut theorem at `t = 0` cannot read
     "degree ≥ 0 ↔ derivable over `B_0`" with a degree in [0,1] — degree ≥ 0
@@ -36,8 +36,8 @@
   * Combination of a source's own uncertainty with the holder's weight is
     `min` (`combine`), the possibilistic default: a claim is no more certain
     than the weaker of "I trust this source this much" and "the source is
-    this sure". The source's supplied value is a preserved record on the
-    graph side (graph-nmms), never overwritten by the combination.
+    this sure". Callers may preserve the source's supplied value alongside
+    the combined weight without overwriting it.
 
   What is proved, in order: base monotonicity of the book's calculus
   (`derivable_mono`, by induction on `Derivable`, the only new fact about
