@@ -1,10 +1,8 @@
 /-
   LeanNmms.Ground
 
-  Stratified defeasible closure over ground atoms, and a checker for a
-  claimed closure with its rule applications. The score checker
-  (`LeanNmms.Score`) grounds the rules of an external Python library and uses
-  this core for the record and for every party.
+  Stratified defeasible closure over ground atoms, and a machine-checked
+  certificate verifier for a claimed closure with its rule applications.
 
   **Semantics.** Atoms are uninterpreted strings. A ground rule has a layer,
   premises, a conclusion (`none` for an exclusion, which never adds atoms)

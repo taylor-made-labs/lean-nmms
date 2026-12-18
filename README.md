@@ -11,7 +11,7 @@ possibilistic extension; and a differential test suite against
 
 - **Zero dependencies (no Mathlib)** — pinned Lean 4.34.1 (`lean-toolchain`).
 - **Zero `sorry`, `admit`, `native_decide`, `extern`, or custom `axiom`** — all
-  2,243 project constants across 8,641 reachable declarations depend only on
+  1,599 project constants across 7,899 reachable declarations depend only on
   `propext`, `Classical.choice`, and `Quot.sound` (`tests/AllConstantsAxioms.lean`),
   replayed in CI with `leanchecker`.
 - **Differential tested against pyNMMS 0.15.1** on 7,000 generated cases (0
@@ -84,7 +84,7 @@ derivability over B plus Containment, not over B (see [Differential test](#diffe
 
 Every theorem below is in namespace `NMMS`. Outside comments and string
 literals, no source file contains `sorry`, `admit`, `native_decide`, `extern`,
-or `axiom`; each of the 2,243 constants of `Main` and `LeanNmms` depends only
+or `axiom`; each of the 1,599 constants of `Main` and `LeanNmms` depends only
 on `propext`, `Classical.choice`, and `Quot.sound`
 (`tests/AllConstantsAxioms.lean`). "Derivable" means derivable in the Lean
 definition `Derivable` (`LeanNmms/Calculus.lean`), which is the specification:
@@ -214,8 +214,7 @@ nothing else. A query has an `id`, a `base` in pyNMMS's
 `MaterialBase.to_dict()` form, and `antecedent` and `consequent` as lists of
 formula trees: `{"atom": "p"}`, `{"neg": F}`, `{"conj": [F, F]}`,
 `{"disj": [F, F]}`, `{"impl": [F, F]}`. The header of `Main.lean` documents
-every field of the sequent, weighted, and closure queries (the `score` request
-is described in `LeanNmms/Score.lean`).
+every field of the sequent, weighted, and closure queries.
 
 To include Containment, add a `MONOTONE` entry `a |~ a` for each atom `a`. For
 every underivable sequent, `nmms-lean` builds a one-branch refutation and
@@ -229,9 +228,8 @@ are rejected before parsing. `--max-line-bytes` (default 4 MiB) and
 `--max-depth` (default 256) bound each line. Because worst-case search is
 exponential in three-premise rules, callers should enforce their own timeout.
 
-Two further request kinds, `"op": "closure"` and `"op": "score"`, check
-ordered closure certificates and ground/entitlement certificates, recomputing
-and echoing a canonical SHA-256 `request_hash`.
+A further request kind, `"op": "closure"`, checks ordered closure certificates,
+recomputing and echoing a canonical SHA-256 `request_hash`.
 
 ## Certificates
 
@@ -280,7 +278,7 @@ dependencies.
 ```sh
 lake build                                        # library and .lake/build/bin/nmms-lean
 lake env lean Axioms.lean                         # prints axioms used by main theorems
-lake env lean tests/AllConstantsAxioms.lean       # FIXES_AXIOMS_OK (2,243 constants)
+lake env lean tests/AllConstantsAxioms.lean       # FIXES_AXIOMS_OK (1,599 constants)
 lake env lean tests/NmmsRules.lean                # kernel examples of the chapter's rules
 lake env lean tests/BookRules.lean                # same-base equivalence to source transcription
 lake env lean tests/PossibilisticExamples.lean    # kernel-checked weighted degree examples
@@ -323,9 +321,8 @@ push and pull request.
   than complete.
 - Not attempted: failure of Cut as a theorem; proving pyNMMS's memo cache
   equal to uncached search (tested differentially only); a memoizing search.
-- Unverified code: `Main.lean`, canonical JSON hashing (`LeanNmms/Wire.lean`,
-  tested against Python `hashlib`/`json`), and the `score` checker's grounding,
-  guard evaluation, attribution, and projection wrappers.
+- Unverified code: `Main.lean` and canonical JSON hashing (`LeanNmms/Wire.lean`,
+  tested against Python `hashlib`/`json`).
 - No earlier mechanization of NMMS in Lean, Rocq, Isabelle, or Agda was found
   in a non-exhaustive web search at the time of writing.
 

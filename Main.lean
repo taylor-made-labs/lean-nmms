@@ -115,10 +115,7 @@
   derivation, false for an accepted refutation, and null when the certificate
   is refused (the checker then does not claim either answer).
 
-  A query with "op": "score" checks a score certificate from an external library;
-  see `LeanNmms/Score.lean`.
-
-  Weighted queries (tracer N, `LeanNmms/Possibilistic.lean`). Each entry of
+  Weighted queries (`LeanNmms/Possibilistic.lean`). Each entry of
   the base may carry "weight": a string "n/d" or "n" of decimal digits (at
   most 40 each), read as the rational n/d in [0,1]; a JSON number is refused,
   so no float ever reaches the scale. A query with "threshold": "n/d" is
@@ -388,9 +385,6 @@ def refutationReason (B : List (Entry String)) (initial : List (Formula String))
           | none => "rejected"
   | _ => "closure refutations need an atomic claim"
 
-/-- Answer an "op": "score" query (`LeanNmms/Score.lean`). -/
-def handleScore (j : Json) (id : Json) : Except String Json := NMMS.Score.handle j id
-
 /-- Answer an "op": "closure" query (see the header). -/
 def handleClosure (j : Json) (id : Json) : Except String Json := do
   let given := (field? j "request_hash").getD Json.null
@@ -452,7 +446,6 @@ def handle (line : String) (members : Nat) : Json :=
       if let some op := field? j "op" then
         match op with
         | Json.str "closure" => return ← handleClosure j id
-        | Json.str "score" => return ← handleScore j id
         | v => throw s!"unknown op {v.compress}"
       let pb ← parseBase (← j.getObjVal? "base")
       let Γ ← (← (← j.getObjVal? "antecedent").getArr?).toList.mapM parseFormula

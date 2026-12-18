@@ -18,9 +18,8 @@
   next round to equal the synchronous step applied to the previous one (as
   sets), and the last round to be a fixpoint of the step.
   `checkEntitlement_sound`: the last round is then exactly `Entitled`
-  (`EntitlementExact`). The external Python library whose certificates
-  `LeanNmms.Score` checks computes the same least
-  fixpoint by chaotic iteration; its step is monotone, so the two agree.
+  (`EntitlementExact`). Because the step operator is monotone, chaotic
+  iteration converges to the same least fixpoint.
 -/
 
 namespace NMMS
