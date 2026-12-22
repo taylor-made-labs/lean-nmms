@@ -10,7 +10,9 @@
 
 #define NMMS_MAX_DEPTH 256u
 #define NMMS_MAX_LINE_BYTES (4u * 1024u * 1024u)
-#define NMMS_MAX_PROOF_STEPS 2000000u
+#define NMMS_MAX_ARENA_BYTES (64u * 1024u * 1024u)
+#define NMMS_MAX_PROOF_STEPS 2000000ULL
+#define NMMS_MAX_WORK_UNITS 20000000ULL
 #define NMMS_MAX_CONN 1000000u
 #define NMMS_ERR_CAP 256u
 
@@ -27,7 +29,11 @@ typedef struct nmms_slab {
 
 typedef struct {
     nmms_slab_t *head;
+    size_t total_bytes;
+    uint64_t work_rem;
+    uint64_t steps_rem;
     int oom;
+    int limit_hit;
 } nmms_arena_t;
 
 typedef struct {
@@ -41,6 +47,8 @@ void *nmms_arena_alloc(nmms_arena_t *a, size_t size);
 void *nmms_arena_calloc(nmms_arena_t *a, size_t count, size_t elem_size);
 nmms_arena_mark_t nmms_arena_mark(const nmms_arena_t *a);
 void nmms_arena_reset(nmms_arena_t *a, nmms_arena_mark_t mark);
+bool nmms_arena_charge(nmms_arena_t *a, uint64_t cost);
+bool nmms_arena_step(nmms_arena_t *a);
 uint64_t nmms_fnv1a(nmms_str_t s);
 
 /* --------------------------------------------------------------------------
@@ -162,14 +170,15 @@ typedef struct {
 
 bool nmms_str_eq(nmms_str_t a, nmms_str_t b);
 bool nmms_str_in(nmms_str_t needle, const nmms_str_t *hay, size_t len);
+bool nmms_str_in_b(nmms_arena_t *a, nmms_str_t needle, const nmms_str_t *hay, size_t len);
 bool nmms_str_subset(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen);
 bool nmms_str_set_eq(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen);
 uint64_t nmms_str_set_hash(nmms_arena_t *a, const nmms_str_t *xs, size_t len);
 bool nmms_formula_eq(const nmms_formula_t *a, const nmms_formula_t *b);
 bool nmms_formula_in(const nmms_formula_t *phi, const nmms_formula_t *const *list, size_t len);
+bool nmms_formula_in_b(nmms_arena_t *a, const nmms_formula_t *phi,
+                       const nmms_formula_t *const *list, size_t len);
 bool nmms_all_atomic(const nmms_formula_t *const *fs, size_t len);
-bool nmms_entry_matches(const nmms_entry_t *e, const nmms_str_t *ga, size_t ga_len,
-                        const nmms_str_t *da, size_t da_len);
 
 /* Compiled base for fast leaf checks (64-bit mask fast path when <= 64 atoms). */
 typedef struct {
@@ -215,7 +224,8 @@ typedef struct {
 } nmms_closure_req_t;
 
 /* Closure checking helpers (c/nmms_base.c & c/nmms_wire.c) */
-bool nmms_entry_fires_on(const nmms_entry_t *e, const nmms_str_t *cl, size_t cl_len);
+bool nmms_entry_fires_on_b(nmms_arena_t *a, const nmms_entry_t *e,
+                           const nmms_str_t *cl, size_t cl_len);
 int nmms_check_derivation(nmms_arena_t *a, const nmms_closure_req_t *req, char *reason_out);
 int nmms_check_closure_refutation(nmms_arena_t *a, const nmms_closure_req_t *req,
                                   char *reason_out);

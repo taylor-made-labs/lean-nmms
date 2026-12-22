@@ -3,11 +3,13 @@
  */
 
 #include "nmms_internal.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define NMMS_SLAB_MIN 8192u
+#define NMMS_SLAB_MAX (1u << 20)
 #define NMMS_BASE_1E9 1000000000ULL
 
 /* --------------------------------------------------------------------------
@@ -16,7 +18,11 @@
 
 void nmms_arena_init(nmms_arena_t *a) {
     a->head = NULL;
+    a->total_bytes = 0u;
+    a->work_rem = NMMS_MAX_WORK_UNITS;
+    a->steps_rem = NMMS_MAX_PROOF_STEPS;
     a->oom = 0;
+    a->limit_hit = 0;
 }
 
 void nmms_arena_destroy(nmms_arena_t *a) {
@@ -27,28 +33,46 @@ void nmms_arena_destroy(nmms_arena_t *a) {
         cur = next;
     }
     a->head = NULL;
+    a->total_bytes = 0u;
+}
+
+static size_t next_slab_cap(const nmms_slab_t *s, size_t aligned) {
+    size_t cap = NMMS_SLAB_MIN;
+    if (s != NULL) {
+        cap = (s->cap < NMMS_SLAB_MAX) ? (s->cap * 2u) : NMMS_SLAB_MAX;
+        if (cap > NMMS_SLAB_MAX) {
+            cap = NMMS_SLAB_MAX;
+        }
+    }
+    return (cap < aligned) ? aligned : cap;
 }
 
 void *nmms_arena_alloc(nmms_arena_t *a, size_t size) {
     if (a->oom) {
         return NULL;
     }
-    size_t aligned = (size == 0) ? 8u : ((size + 7u) & ~(size_t)7u);
+    size_t aligned = (size == 0u) ? 8u : ((size + 7u) & ~(size_t)7u);
     if (aligned < size) {
         a->oom = 1;
         return NULL;
     }
     nmms_slab_t *s = a->head;
     if (s == NULL || aligned > s->cap - s->used) {
-        size_t next_cap = (s != NULL && s->cap < (1u << 20)) ? (s->cap * 2u) : NMMS_SLAB_MIN;
-        if (next_cap < aligned) {
-            next_cap = aligned;
-        }
-        if (next_cap > SIZE_MAX - sizeof(nmms_slab_t)) {
+        if (a->total_bytes >= NMMS_MAX_ARENA_BYTES) {
             a->oom = 1;
             return NULL;
         }
-        nmms_slab_t *ns = (nmms_slab_t *)malloc(sizeof(nmms_slab_t) + next_cap);
+        size_t rem = NMMS_MAX_ARENA_BYTES - a->total_bytes;
+        if (rem < sizeof(nmms_slab_t) || aligned > rem - sizeof(nmms_slab_t)) {
+            a->oom = 1;
+            return NULL;
+        }
+        size_t next_cap = next_slab_cap(s, aligned);
+        if (next_cap > rem - sizeof(nmms_slab_t)) {
+            next_cap = rem - sizeof(nmms_slab_t);
+        }
+        size_t slab_bytes = sizeof(nmms_slab_t) + next_cap;
+        nmms_slab_t *ns = (nmms_slab_t *)malloc(slab_bytes);
         if (ns == NULL) {
             a->oom = 1;
             return NULL;
@@ -57,6 +81,7 @@ void *nmms_arena_alloc(nmms_arena_t *a, size_t size) {
         ns->cap = next_cap;
         ns->used = 0;
         a->head = ns;
+        a->total_bytes += slab_bytes;
         s = ns;
     }
     unsigned char *base = (unsigned char *)(s + 1);
@@ -91,12 +116,39 @@ nmms_arena_mark_t nmms_arena_mark(const nmms_arena_t *a) {
 void nmms_arena_reset(nmms_arena_t *a, nmms_arena_mark_t mark) {
     while (a->head != NULL && a->head != mark.slab) {
         nmms_slab_t *next = a->head->next;
+        size_t slab_bytes = sizeof(nmms_slab_t) + a->head->cap;
+        a->total_bytes = (a->total_bytes >= slab_bytes) ? (a->total_bytes - slab_bytes) : 0u;
         free(a->head);
         a->head = next;
     }
     if (a->head != NULL) {
         a->head->used = mark.used;
     }
+}
+
+bool nmms_arena_charge(nmms_arena_t *a, uint64_t cost) {
+    if (a->limit_hit) {
+        return false;
+    }
+    if (cost > a->work_rem) {
+        a->work_rem = 0u;
+        a->limit_hit = 1;
+        return false;
+    }
+    a->work_rem -= cost;
+    return true;
+}
+
+bool nmms_arena_step(nmms_arena_t *a) {
+    if (a->limit_hit) {
+        return false;
+    }
+    if (a->steps_rem == 0u) {
+        a->limit_hit = 1;
+        return false;
+    }
+    a->steps_rem--;
+    return true;
 }
 
 uint64_t nmms_fnv1a(nmms_str_t s) {
@@ -283,7 +335,7 @@ static void u135_format(const nmms_u135_t *x, nmms_buf_t *out) {
     nmms_buf_put_u64(out, (uint64_t)x->d[top]);
     for (int i = top - 1; i >= 0; i--) {
         char chunk[16];
-        snprintf(chunk, sizeof(chunk), "%09u", x->d[i]);
+        snprintf(chunk, sizeof(chunk), "%09" PRIu32, x->d[i]);
         nmms_buf_put(out, chunk, 9u);
     }
 }

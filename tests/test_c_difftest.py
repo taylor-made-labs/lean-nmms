@@ -463,6 +463,38 @@ class TestCNmmsDifferential(unittest.TestCase):
             t.join()
         self.assertEqual(results, [True] * 8)
 
+    def test_hardening_arena_cap_work_budget_and_json_dups(self) -> None:
+        t0 = time.perf_counter()
+        disj_out = nmms_c.eval_json(gen.make_20k_disj_query(), lib=self.lib)
+        disj_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(disj_out.get("id"), "disj20k")
+        self.assertIn("error", disj_out)
+        self.assertLess(disj_ms, 500.0, f"20k disj took {disj_ms:.1f}ms")
+
+        t1 = time.perf_counter()
+        deg_out = nmms_c.eval_json(gen.make_degree_blowup_query(), lib=self.lib)
+        deg_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(deg_out.get("id"), "deg-blowup")
+        self.assertIn("limit", deg_out.get("error", ""))
+        self.assertLess(deg_ms, 500.0, f"degree blowup took {deg_ms:.1f}ms")
+
+        t2 = time.perf_counter()
+        cl_out = nmms_c.eval_json(gen.make_closure_work_limit_query(), lib=self.lib)
+        cl_ms = (time.perf_counter() - t2) * 1000.0
+        self.assertEqual(cl_out.get("id"), "cl-work-limit")
+        self.assertIn("limit", cl_out.get("error", ""))
+        self.assertLess(cl_ms, 500.0, f"closure budget check took {cl_ms:.1f}ms")
+
+        many = ",".join(f'"k{i}":1' for i in range(200))
+        ok_obj = (
+            '{"id":"ok-obj","base":{"consequences":[]},"antecedent":[],"consequent":[],'
+            + many
+            + "}"
+        ).encode()
+        dup_obj = ('{"id":"dup-obj",' + many + ',"k0":2}').encode()
+        self.assertIs(nmms_c.eval_json(ok_obj, lib=self.lib)["derivable"], False)
+        self.assertIn("repeats a key", nmms_c.eval_json(dup_obj, lib=self.lib)["error"])
+
     def test_5000_randomized_differential_queries(self) -> None:
         rng = random.Random(20261222)
         queries = (

@@ -21,6 +21,42 @@ bool nmms_str_in(nmms_str_t needle, const nmms_str_t *hay, size_t len) {
     return false;
 }
 
+bool nmms_str_in_b(nmms_arena_t *a, nmms_str_t needle, const nmms_str_t *hay, size_t len) {
+    if (!nmms_arena_charge(a, 1u)) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (!nmms_arena_charge(a, 1u)) {
+            return false;
+        }
+        if (nmms_str_eq(needle, hay[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    const nmms_str_t *items;
+    size_t len;
+} str_slice_t;
+
+static bool str_subset_b(nmms_arena_t *a, str_slice_t x, str_slice_t y) {
+    if (!nmms_arena_charge(a, 1u)) {
+        return false;
+    }
+    for (size_t i = 0; i < x.len; i++) {
+        if (!nmms_str_in_b(a, x.items[i], y.items, y.len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool str_set_eq_b(nmms_arena_t *a, str_slice_t x, str_slice_t y) {
+    return str_subset_b(a, x, y) && str_subset_b(a, y, x);
+}
+
 bool nmms_str_subset(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen) {
     for (size_t i = 0; i < xlen; i++) {
         if (!nmms_str_in(x[i], y, ylen)) {
@@ -117,6 +153,22 @@ bool nmms_formula_in(const nmms_formula_t *phi, const nmms_formula_t *const *lis
     return false;
 }
 
+bool nmms_formula_in_b(nmms_arena_t *a, const nmms_formula_t *phi,
+                       const nmms_formula_t *const *list, size_t len) {
+    if (!nmms_arena_charge(a, 1u)) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (!nmms_arena_charge(a, 1u)) {
+            return false;
+        }
+        if (nmms_formula_eq(phi, list[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool nmms_all_atomic(const nmms_formula_t *const *fs, size_t len) {
     for (size_t i = 0; i < len; i++) {
         if (fs[i]->kind != NMMS_ATOM) {
@@ -126,55 +178,65 @@ bool nmms_all_atomic(const nmms_formula_t *const *fs, size_t len) {
     return true;
 }
 
-static bool guard_allows_str(const nmms_guard_t *g, const nmms_str_t *ga, size_t ga_len,
-                             const nmms_str_t *da, size_t da_len) {
+static bool guard_allows_b(nmms_arena_t *a, const nmms_guard_t *g,
+                           str_slice_t ga, str_slice_t da) {
+    if (!nmms_arena_charge(a, 1u)) {
+        return false;
+    }
     for (size_t i = 0; i < g->left_len; i++) {
-        if (nmms_str_in(g->left[i], ga, ga_len)) {
+        if (nmms_str_in_b(a, g->left[i], ga.items, ga.len) || a->limit_hit) {
             return false;
         }
     }
     for (size_t i = 0; i < g->right_len; i++) {
-        if (nmms_str_in(g->right[i], da, da_len)) {
+        if (nmms_str_in_b(a, g->right[i], da.items, da.len) || a->limit_hit) {
             return false;
         }
     }
     for (size_t i = 0; i < g->pairs_len; i++) {
-        const nmms_excl_pair_t *p = &g->pairs[i];
-        if (nmms_str_subset(p->ant, p->ant_len, ga, ga_len)
-            && nmms_str_subset(p->con, p->con_len, da, da_len)) {
+        str_slice_t pa = {g->pairs[i].ant, g->pairs[i].ant_len};
+        str_slice_t pc = {g->pairs[i].con, g->pairs[i].con_len};
+        if (str_subset_b(a, pa, ga) && str_subset_b(a, pc, da)) {
+            return false;
+        }
+        if (a->limit_hit) {
             return false;
         }
     }
     return true;
 }
 
-bool nmms_entry_matches(const nmms_entry_t *e, const nmms_str_t *ga, size_t ga_len,
-                        const nmms_str_t *da, size_t da_len) {
+static bool entry_matches_b(nmms_arena_t *a, const nmms_entry_t *e,
+                            str_slice_t ga, str_slice_t da) {
+    str_slice_t ea = {e->ant, e->ant_len};
+    str_slice_t ec = {e->con, e->con_len};
     if (e->rob_kind == NMMS_ROB_EXACT) {
-        return nmms_str_set_eq(e->ant, e->ant_len, ga, ga_len)
-               && nmms_str_set_eq(e->con, e->con_len, da, da_len);
+        return str_set_eq_b(a, ea, ga) && str_set_eq_b(a, ec, da);
     }
-    if (!nmms_str_subset(e->ant, e->ant_len, ga, ga_len)
-        || !nmms_str_subset(e->con, e->con_len, da, da_len)) {
+    if (!str_subset_b(a, ea, ga) || !str_subset_b(a, ec, da)) {
         return false;
     }
     if (e->rob_kind == NMMS_ROB_MONOTONE) {
         return true;
     }
-    return guard_allows_str(&e->guard, ga, ga_len, da, da_len);
+    return guard_allows_b(a, &e->guard, ga, da);
 }
 
-bool nmms_entry_fires_on(const nmms_entry_t *e, const nmms_str_t *cl, size_t cl_len) {
-    if (!nmms_str_subset(e->ant, e->ant_len, cl, cl_len)) {
+bool nmms_entry_fires_on_b(nmms_arena_t *a, const nmms_entry_t *e,
+                           const nmms_str_t *cl, size_t cl_len) {
+    str_slice_t ea = {e->ant, e->ant_len};
+    str_slice_t ec = {e->con, e->con_len};
+    str_slice_t cls = {cl, cl_len};
+    if (!str_subset_b(a, ea, cls)) {
         return false;
     }
     for (size_t i = 0; i < e->con_len; i++) {
-        if (nmms_str_in(e->con[i], cl, cl_len)) {
+        if (nmms_str_in_b(a, e->con[i], cl, cl_len) || a->limit_hit) {
             return false;
         }
     }
     if (e->rob_kind == NMMS_ROB_GUARDED) {
-        return guard_allows_str(&e->guard, e->ant, e->ant_len, e->con, e->con_len);
+        return guard_allows_b(a, &e->guard, ea, ec);
     }
     return true;
 }
@@ -316,6 +378,9 @@ static bool fast_entry_matches(const nmms_fast_entry_t *fe, uint64_t ga, uint64_
 
 bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
                       const nmms_sequent_t *seq) {
+    if (!nmms_arena_charge(a, 1u + (uint64_t)seq->ant_len + (uint64_t)seq->con_len)) {
+        return false;
+    }
     if (!nmms_all_atomic(seq->ant, seq->ant_len) || !nmms_all_atomic(seq->con, seq->con_len)) {
         return false;
     }
@@ -323,6 +388,12 @@ bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
         return false;
     }
     if (cb->use_mask) {
+        uint64_t scan_cost = ((uint64_t)seq->ant_len + (uint64_t)seq->con_len)
+                             * ((uint64_t)cb->atom_count + 1u)
+                             + (uint64_t)cb->raw->len;
+        if (!nmms_arena_charge(a, scan_cost)) {
+            return false;
+        }
         uint64_t ga = side_atom_mask(cb, seq->ant, seq->ant_len);
         uint64_t da = side_atom_mask(cb, seq->con, seq->con_len);
         for (size_t i = 0; i < cb->raw->len; i++) {
@@ -345,10 +416,15 @@ bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
     for (size_t i = 0; i < seq->con_len; i++) {
         da[i] = seq->con[i]->atom;
     }
+    str_slice_t ga_sl = {ga, seq->ant_len};
+    str_slice_t da_sl = {da, seq->con_len};
     bool ok = false;
     for (size_t i = 0; i < cb->raw->len; i++) {
-        if (nmms_entry_matches(&cb->raw->entries[i], ga, seq->ant_len, da, seq->con_len)) {
+        if (entry_matches_b(a, &cb->raw->entries[i], ga_sl, da_sl)) {
             ok = true;
+            break;
+        }
+        if (a->limit_hit) {
             break;
         }
     }

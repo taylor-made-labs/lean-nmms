@@ -1,6 +1,10 @@
 CC ?= cc
 AR ?= ar
-CFLAGS := -std=c99 -O2 -fPIC -Wall -Wextra -Werror
+WERROR ?= 0
+CFLAGS := -std=c99 -O2 -fPIC -Wall -Wextra
+ifeq ($(WERROR),1)
+CFLAGS += -Werror
+endif
 
 SRCS := nmms_q01.c nmms_json_io.c nmms_json.c nmms_base.c nmms_core.c nmms_cert.c nmms_parse.c nmms_wire.c nmms.c
 OBJS := $(SRCS:.c=.o)

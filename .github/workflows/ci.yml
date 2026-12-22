@@ -54,6 +54,43 @@ jobs:
       - name: Possibilistic weighted CLI tests
         run: python3 -B -m unittest -v tests.test_possibilistic_cli
 
+      - name: C99 differential verification against nmms-lean
+        env:
+          NMMS_LEAN_EXE: ${{ github.workspace }}/.lake/build/bin/nmms-lean
+        run: |
+          make -C c WERROR=1 all test
+          python3 -B -m unittest -v tests.test_c_difftest
+
+  c-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build and test C99 runtime (-Werror, -Wpedantic, -DNDEBUG)
+        run: |
+          set -e
+          make -C c WERROR=1 clean all test
+          mkdir -p "$RUNNER_TEMP/ped"
+          for f in c/nmms_q01.c c/nmms_json_io.c c/nmms_json.c c/nmms_base.c c/nmms_core.c c/nmms_cert.c c/nmms_parse.c c/nmms_wire.c c/nmms.c c/nmms_test.c; do
+            cc -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -c "$f" -o "$RUNNER_TEMP/ped/$(basename "$f").o"
+          done
+          cc -std=c99 -O2 -DNDEBUG -Wall -Wextra -Werror c/nmms_test.c c/libnmms.a -o "$RUNNER_TEMP/nmms_test_ndebug"
+          "$RUNNER_TEMP/nmms_test_ndebug"
+
+      - name: Sanitizer checks (ASan + UBSan + LSan)
+        run: |
+          set -e
+          cc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+            c/nmms_test.c c/nmms_q01.c c/nmms_json_io.c c/nmms_json.c c/nmms_base.c \
+            c/nmms_core.c c/nmms_cert.c c/nmms_parse.c c/nmms_wire.c c/nmms.c \
+            -o "$RUNNER_TEMP/nmms_test_san"
+          ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            "$RUNNER_TEMP/nmms_test_san"
+
   differential:
     # Compares the built executable with pyNMMS 0.15.1 (pinned, hash-checked
     # in difftest/requirements.txt) on generated cases: pyNMMS over a base

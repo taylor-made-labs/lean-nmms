@@ -3,6 +3,7 @@
  */
 
 #include "nmms_internal.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,7 +122,8 @@ static int prescan_string_escape(const char *s, size_t len, size_t i,
         return 0;
     }
     if (c >= 0xdc00u) {
-        snprintf(err, err_cap, "unpaired UTF-16 surrogate escape \\u%04X in a JSON string", c);
+        snprintf(err, err_cap, "unpaired UTF-16 surrogate escape \\u%04" PRIX32 " in a JSON string",
+                 c);
         return -1;
     }
     uint32_t d = 0;
@@ -129,7 +131,7 @@ static int prescan_string_escape(const char *s, size_t len, size_t i,
         *skip = 11u;
         return 0;
     }
-    snprintf(err, err_cap, "unpaired UTF-16 surrogate escape \\u%04X in a JSON string", c);
+    snprintf(err, err_cap, "unpaired UTF-16 surrogate escape \\u%04" PRIX32 " in a JSON string", c);
     return -1;
 }
 

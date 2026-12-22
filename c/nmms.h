@@ -1,7 +1,7 @@
 /*
  * nmms.h — In-process C99 Non-Monotonic Multi-Conclusion Sequent Calculus (NMMS)
  *
- * Matches the verified Lean 4 specification (LeanNmms modules and Main.lean):
+ * Differentially tested against the verified Lean 4 specification (LeanNmms modules and Main.lean):
  *   - No hidden Containment axiom (axioms are atomic base sequents only)
  *   - Exact / Monotone / Guarded (antecedent, consequent, exclusion pairs) bases
  *   - Non-backtracking invertible proof search, one-branch refutation & checker
@@ -118,15 +118,20 @@ typedef struct {
     size_t refute_len;
 } nmms_eval_out_t;
 
+/* Structured C99 API error codes (all negative; non-negative values indicate success). */
+#define NMMS_ERR_INVALID (-1) /* invalid caller argument, malformed weight, or small buffer */
+#define NMMS_ERR_OOM     (-2) /* out of memory or per-request arena memory limit exceeded */
+#define NMMS_ERR_LIMIT   (-3) /* per-request proof step or work budget exceeded */
+
 /* Decide sequent derivability over an unweighted material base.
  * When underivable, also builds and verifies a one-branch refutation.
- * Returns 0 on success, -1 on invalid arguments or allocation failure. */
+ * Returns 0 on success, or a negative NMMS_ERR_* code on error. */
 int nmms_decide(const nmms_base_t *base, const nmms_sequent_t *seq, nmms_eval_out_t *out);
 
 /* Compute the possibilistic degree of a sequent over a weighted base.
  * `weights` must have `base->len` decimal rational strings ("n" or "n/d" in [0,1]).
  * Writes "n/d" (NUL-terminated) into `degree_buf` (recommended cap >= 96).
- * Returns 1 if a degree exists, 0 if no cut derives the sequent, or -1 on error. */
+ * Returns 1 if a degree exists, 0 if no cut derives the sequent, or a negative NMMS_ERR_* code. */
 int nmms_decide_weighted_degree(const nmms_base_t *base, const char *const *weights,
                                 const nmms_sequent_t *seq, char *degree_buf, size_t buf_cap);
 

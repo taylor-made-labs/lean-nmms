@@ -294,6 +294,55 @@ disagreements, 0 parser mismatches, and 0 Lean errors:
 | `summary-main-fast.json` | 20261012, 3, 3 | 5,000 | 2,280 | 723 | 1,557 | 2,280 / 2,280 | 6,997 / 6,997 | 0 / 0 (of 7,377) | 0 |
 | `summary-deep-fast.json` | 7, 4, 4 | 2,000 | 1,151 | 263 | 888 | 1,151 / 1,151 | 2,586 / 2,586 | 0 / 0 (of 4,180) | 0 |
 
+## In-Process C99 Runtime (`c/`)
+
+For callers that need low-latency in-process evaluation without spawning a
+subprocess, `c/` provides a zero-dependency ISO C99 library (`libnmms.so` /
+`libnmms.a`) and a stdlib-only Python `ctypes` wrapper (`c/python/nmms_c.py`).
+The C99 library is **not formally verified in Lean**; Lean remains the
+machine-checked proof and differential-test oracle, and `tests/test_c_difftest.py`
+compares `libnmms.so` against `nmms-lean` across 5,200+ randomized unweighted,
+weighted, closure, certificate, and adversarial queries.
+
+### Build and usage
+
+```sh
+make -C c all test                # builds c/libnmms.so, c/libnmms.a, c/nmms_test
+make -C c WERROR=1 clean all test # strict -Werror build used in CI
+```
+
+- **Structured C99 API (`c/nmms.h`):** `nmms_decide` and
+  `nmms_decide_weighted_degree` operate directly on C structs with zero JSON
+  overhead and return distinct error codes (`NMMS_ERR_INVALID = -1`,
+  `NMMS_ERR_OOM = -2`, `NMMS_ERR_LIMIT = -3`).
+- **JSONL ABI (`c/nmms.h`) & Python wrapper (`c/python/nmms_c.py`):**
+  `nmms_eval_json` and `nmms_eval_batch_jsonl` match `nmms-lean`'s JSON Lines
+  wire format. `c/python/nmms_c.py` loads `c/libnmms.so` by default or uses the
+  `NMMS_LIB_PATH` environment variable when set.
+
+### In-process resource limits
+
+Because an embedded library shares an address space with its host process, the
+C99 runtime enforces hard per-request bounds:
+
+- **4 MiB line limit** (`NMMS_MAX_LINE_BYTES`), matching `nmms-lean`'s default
+  `--max-line-bytes`.
+- **64 MiB per-request arena memory cap** (`NMMS_MAX_ARENA_BYTES`), preventing
+  branching-frame explosion from triggering the OS OOM killer.
+- **Unified per-request work and proof-step budget**
+  (`NMMS_MAX_WORK_UNITS = 20,000,000`, `NMMS_MAX_PROOF_STEPS = 2,000,000`)
+  shared across iterative O(1)-stack proof search, all cuts of a weighted
+  `"degree": true` query, refutation verification, and closure checks.
+- **Deep structured-API validation** (pointers, enum kinds, cycle detection,
+  nesting depth `<= 256`, and shared-DAG connective bounds) and worst-case
+  $O(n \log n)$ JSON duplicate-key checking.
+
+Differential verification against a built `nmms-lean` binary:
+
+```sh
+NMMS_LEAN_EXE=.lake/build/bin/nmms-lean python3 -B -m unittest -v tests.test_c_difftest
+```
+
 ## Build and test
 
 Pinned toolchain: Lean 4.34.1 (`lean-toolchain`), zero external Lean

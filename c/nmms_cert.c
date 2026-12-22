@@ -318,13 +318,24 @@ static int build_cert_premises(nmms_arena_t *a, const nmms_sequent_t *seq,
 
 int nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
                     const nmms_cert_t *cert, const nmms_sequent_t *seq) {
+    if (a->limit_hit) {
+        return NMMS_ERR_LIMIT;
+    }
+    if (a->oom) {
+        return NMMS_ERR_OOM;
+    }
     if (cert->is_ax) {
         bool ok = nmms_axiom_check(a, cb, seq);
-        return a->oom ? -1 : (ok ? 1 : 0);
+        return a->limit_hit ? NMMS_ERR_LIMIT : (a->oom ? NMMS_ERR_OOM : (ok ? 1 : 0));
     }
     const nmms_formula_t *const *side = cert->left ? seq->ant : seq->con;
     size_t slen = cert->left ? seq->ant_len : seq->con_len;
-    if (!nmms_formula_in(cert->principal, side, slen) || cert->principal->kind == NMMS_ATOM) {
+    bool in_side = (cert->principal->kind != NMMS_ATOM)
+                   && nmms_formula_in_b(a, cert->principal, side, slen);
+    if (a->limit_hit || !nmms_arena_charge(a, 1u + (uint64_t)slen)) {
+        return NMMS_ERR_LIMIT;
+    }
+    if (!in_side) {
         return 0;
     }
     nmms_arena_mark_t mark = nmms_arena_mark(a);
@@ -332,7 +343,7 @@ int nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
     int n = build_cert_premises(a, seq, cert, prems);
     if (n <= 0) {
         nmms_arena_reset(a, mark);
-        return a->oom ? -1 : 0;
+        return a->oom ? NMMS_ERR_OOM : 0;
     }
     int rc = 1;
     for (int i = 0; i < n; i++) {
@@ -343,5 +354,5 @@ int nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
         }
     }
     nmms_arena_reset(a, mark);
-    return a->oom ? -1 : rc;
+    return a->limit_hit ? NMMS_ERR_LIMIT : (a->oom ? NMMS_ERR_OOM : rc);
 }

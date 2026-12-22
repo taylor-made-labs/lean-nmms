@@ -4,6 +4,7 @@
 
 #include "nmms_internal.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -402,6 +403,15 @@ static nmms_json_t *parse_value(jparser_t *p) {
     return NULL;
 }
 
+static int jstr_cmp(const void *pa, const void *pb) {
+    const nmms_str_t *a = (const nmms_str_t *)pa;
+    const nmms_str_t *b = (const nmms_str_t *)pb;
+    if (a->len != b->len) {
+        return (a->len < b->len) ? -1 : 1;
+    }
+    return (a->len > 0u) ? memcmp(a->data, b->data, a->len) : 0;
+}
+
 static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
     if (obj->len <= 16u) {
         for (size_t i = 0; i < obj->len; i++) {
@@ -413,32 +423,24 @@ static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
         }
         return 0;
     }
-    if (obj->len > SIZE_MAX / 4u) {
-        a->oom = 1;
-        return -1;
-    }
-    size_t cap = 32u;
-    while (cap < obj->len * 2u) {
-        cap *= 2u;
-    }
     nmms_arena_mark_t mark = nmms_arena_mark(a);
-    size_t *slots = (size_t *)nmms_arena_calloc(a, cap, sizeof(size_t));
-    if (slots == NULL) {
+    nmms_str_t *keys = (nmms_str_t *)nmms_arena_calloc(a, obj->len, sizeof(nmms_str_t));
+    if (keys == NULL) {
         return -1;
     }
     for (size_t i = 0; i < obj->len; i++) {
-        size_t idx = (size_t)(nmms_fnv1a(obj->kvs[i].key) & (cap - 1u));
-        while (slots[idx] != 0u) {
-            if (nmms_str_eq(obj->kvs[slots[idx] - 1u].key, obj->kvs[i].key)) {
-                nmms_arena_reset(a, mark);
-                return -1;
-            }
-            idx = (idx + 1u) & (cap - 1u);
+        keys[i] = obj->kvs[i].key;
+    }
+    qsort(keys, obj->len, sizeof(nmms_str_t), jstr_cmp);
+    int rc = 0;
+    for (size_t i = 1u; i < obj->len; i++) {
+        if (nmms_str_eq(keys[i - 1u], keys[i])) {
+            rc = -1;
+            break;
         }
-        slots[idx] = i + 1u;
     }
     nmms_arena_reset(a, mark);
-    return 0;
+    return rc;
 }
 
 static int check_ast_dups(nmms_arena_t *a, const nmms_json_t *j) {

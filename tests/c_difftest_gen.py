@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import random
 from typing import Any
@@ -234,3 +235,55 @@ def gen_adversarial_queries(rng: random.Random, count: int) -> list[bytes]:
         else:
             out.append(_adversarial_semantic(rng, i, kind))
     return out
+
+
+def make_20k_disj_query() -> bytes:
+    ant = [{"disj": [{"atom": f"x{i}"}, {"atom": "p" if i % 2 else "q"}]} for i in range(20000)]
+    return encode_query(
+        {"id": "disj20k", "base": {"consequences": []}, "antecedent": ant, "consequent": []}
+    )
+
+
+def make_degree_blowup_query() -> bytes:
+    n_entries = 200
+    entries = [
+        {
+            "antecedent": [],
+            "consequent": [f"c{i}"],
+            "robustness": "monotone",
+            "weight": f"{n_entries - i}/{n_entries}",
+        }
+        for i in range(n_entries)
+    ]
+    ant = [{"disj": [{"atom": f"p{i}"}, {"atom": f"q{i}"}]} for i in range(12)]
+    con = [{"atom": f"c{i}"} for i in range(n_entries)]
+    return encode_query(
+        {
+            "id": "deg-blowup",
+            "base": {"consequences": entries},
+            "antecedent": ant,
+            "consequent": con,
+            "degree": True,
+        }
+    )
+
+
+def make_closure_work_limit_query() -> bytes:
+    entries = [{"antecedent": [f"x{i}"], "consequent": [f"y{i}"]} for i in range(3000)]
+    closure = [f"c{i}" for i in range(7500)]
+    bound = {
+        "op": "closure",
+        "base": {"consequences": entries},
+        "initial_premises": [],
+        "claim": {"atom": "z"},
+    }
+    canon = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    req_hash = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    return encode_query(
+        {
+            **bound,
+            "id": "cl-work-limit",
+            "request_hash": req_hash,
+            "certificate": {"kind": "closure-refutation", "steps": [], "closure": closure},
+        }
+    )

@@ -184,7 +184,7 @@ static int select_active_base(nmms_arena_t *a, const nmms_parsed_base_t *pb,
 static int set_search_err(int rc, char *err) {
     if (err[0] == '\0') {
         snprintf(err, NMMS_ERR_CAP,
-                 rc == -2 ? "proof search step limit exceeded" : "out of memory");
+                 rc == NMMS_ERR_LIMIT ? "proof search work limit exceeded" : "out of memory");
     }
     return -1;
 }
@@ -200,8 +200,9 @@ static int eval_cert_opt(nmms_arena_t *a, const nmms_json_t *root, const nmms_pa
         return -2;
     }
     int crc = nmms_check_cert(a, cb, cert, seq);
-    if (crc < 0 || a->oom) {
-        snprintf(err, NMMS_ERR_CAP, "out of memory");
+    if (crc < 0 || a->oom || a->limit_hit) {
+        set_search_err((crc == NMMS_ERR_LIMIT || a->limit_hit) ? NMMS_ERR_LIMIT : NMMS_ERR_OOM,
+                       err);
         return -2;
     }
     return crc;
@@ -250,7 +251,7 @@ static int eval_sequent_query(nmms_arena_t *a, const nmms_json_t *root, const nm
     nmms_eval_out_t ev;
     if (select_active_base(a, &pb, &wopts, &active, err) != 0
         || nmms_compile_base(a, &active, &cb) != 0) {
-        return set_search_err(-1, err);
+        return set_search_err(NMMS_ERR_OOM, err);
     }
     int prc = nmms_prove_and_refute(a, &cb, &seq, &ev);
     if (prc != 0) {
@@ -403,24 +404,23 @@ const char *nmms_version(void) {
 
 int nmms_decide(const nmms_base_t *base, const nmms_sequent_t *seq, nmms_eval_out_t *out) {
     if (out == NULL || nmms_validate_base(base) != 0 || nmms_validate_sequent(seq) != 0) {
-        return -1;
+        return NMMS_ERR_INVALID;
     }
     nmms_arena_t arena;
     nmms_arena_init(&arena);
     nmms_compiled_base_t cb;
-    int rc = nmms_compile_base(&arena, base, &cb);
-    if (rc == 0) {
-        rc = nmms_prove_and_refute(&arena, &cb, seq, out);
-    }
+    int rc = (nmms_compile_base(&arena, base, &cb) == 0)
+        ? nmms_prove_and_refute(&arena, &cb, seq, out)
+        : NMMS_ERR_OOM;
     nmms_arena_destroy(&arena);
-    return (rc == 0) ? 0 : -1;
+    return rc;
 }
 
 int nmms_decide_weighted_degree(const nmms_base_t *base, const char *const *weights,
                                 const nmms_sequent_t *seq, char *degree_buf, size_t buf_cap) {
     if (degree_buf == NULL || buf_cap == 0u || nmms_validate_base(base) != 0
         || nmms_validate_sequent(seq) != 0 || (base->len > 0u && weights == NULL)) {
-        return -1;
+        return NMMS_ERR_INVALID;
     }
     nmms_arena_t arena;
     nmms_arena_init(&arena);
@@ -430,31 +430,32 @@ int nmms_decide_weighted_degree(const nmms_base_t *base, const char *const *weig
         ws = (nmms_q01_t *)nmms_arena_calloc(&arena, base->len, sizeof(nmms_q01_t));
         if (ws == NULL) {
             nmms_arena_destroy(&arena);
-            return -1;
+            return NMMS_ERR_OOM;
         }
         for (size_t i = 0; i < base->len; i++) {
             if (weights[i] == NULL
                 || nmms_q01_parse(weights[i], strlen(weights[i]), &ws[i], err, sizeof(err)) != 0) {
                 nmms_arena_destroy(&arena);
-                return -1;
+                return NMMS_ERR_INVALID;
             }
         }
     }
     nmms_q01_t deg;
     int rc = nmms_compute_degree(&arena, base, ws, seq, &deg);
     nmms_arena_destroy(&arena);
-    if (rc < 0) {
-        return -1;
-    }
-    if (rc == 0) {
-        return 0;
+    if (rc <= 0) {
+        return rc;
     }
     nmms_buf_t tmp;
     nmms_buf_init(&tmp);
     nmms_q01_format(&deg, &tmp);
-    if (tmp.oom || tmp.len + 1u > buf_cap) {
+    if (tmp.oom) {
         nmms_buf_free(&tmp);
-        return -1;
+        return NMMS_ERR_OOM;
+    }
+    if (tmp.len + 1u > buf_cap) {
+        nmms_buf_free(&tmp);
+        return NMMS_ERR_INVALID;
     }
     memcpy(degree_buf, tmp.data, tmp.len + 1u);
     nmms_buf_free(&tmp);
