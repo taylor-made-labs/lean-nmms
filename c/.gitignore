@@ -1,0 +1,4 @@
+*.o
+libnmms.so
+libnmms.a
+nmms_test
