@@ -5,11 +5,13 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 _DEFAULT_LIB: ctypes.CDLL | None = None
+_DEFAULT_LIB_LOCK = threading.Lock()
 
 
 def _default_lib_path() -> Path:
@@ -39,13 +41,12 @@ def _configure_abi(lib: ctypes.CDLL) -> ctypes.CDLL:
 def load_libnmms(lib_path: str | Path | None = None) -> ctypes.CDLL:
     """Load libnmms shared library and bind its C99 ABI signatures."""
     global _DEFAULT_LIB
-    if lib_path is None and _DEFAULT_LIB is not None:
-        return _DEFAULT_LIB
-    path = Path(lib_path) if lib_path is not None else _default_lib_path()
-    lib = _configure_abi(ctypes.CDLL(str(path)))
     if lib_path is None:
-        _DEFAULT_LIB = lib
-    return lib
+        with _DEFAULT_LIB_LOCK:
+            if _DEFAULT_LIB is None:
+                _DEFAULT_LIB = _configure_abi(ctypes.CDLL(str(_default_lib_path())))
+            return _DEFAULT_LIB
+    return _configure_abi(ctypes.CDLL(str(Path(lib_path))))
 
 
 def version(lib: ctypes.CDLL | None = None) -> str:
@@ -111,4 +112,4 @@ def eval_batch_jsonl(
 ) -> list[dict[str, Any]]:
     """Evaluate a JSONL batch in-process and return the parsed JSON response dicts."""
     text = eval_batch_jsonl_raw(jsonl, lib=lib)
-    return [json.loads(line) for line in text.splitlines() if line]
+    return [json.loads(line) for line in text.split("\n") if line]

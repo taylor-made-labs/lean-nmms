@@ -34,6 +34,64 @@ bool nmms_str_set_eq(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size
     return nmms_str_subset(x, xlen, y, ylen) && nmms_str_subset(y, ylen, x, xlen);
 }
 
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+uint64_t nmms_str_set_hash(nmms_arena_t *a, const nmms_str_t *xs, size_t len) {
+    uint64_t h_xor = 0, h_sum = 0, count = 0;
+    if (len <= 32u) {
+        for (size_t i = 0; i < len; i++) {
+            if (!nmms_str_in(xs[i], xs, i)) {
+                uint64_t h = mix64(nmms_fnv1a(xs[i]));
+                h_xor ^= h;
+                h_sum += h;
+                count++;
+            }
+        }
+        return mix64(h_xor ^ (h_sum * 0x9e3779b97f4a7c15ULL) ^ count);
+    }
+    if (len > SIZE_MAX / 4u) {
+        a->oom = 1;
+        return 0u;
+    }
+    size_t cap = 64u;
+    while (cap < len * 2u) {
+        cap *= 2u;
+    }
+    nmms_arena_mark_t mark = nmms_arena_mark(a);
+    size_t *slots = (size_t *)nmms_arena_calloc(a, cap, sizeof(size_t));
+    if (slots == NULL) {
+        return 0u;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint64_t raw = nmms_fnv1a(xs[i]);
+        size_t idx = (size_t)(raw & (cap - 1u));
+        bool dup = false;
+        while (slots[idx] != 0u) {
+            if (nmms_str_eq(xs[slots[idx] - 1u], xs[i])) {
+                dup = true;
+                break;
+            }
+            idx = (idx + 1u) & (cap - 1u);
+        }
+        if (!dup) {
+            slots[idx] = i + 1u;
+            uint64_t h = mix64(raw);
+            h_xor ^= h;
+            h_sum += h;
+            count++;
+        }
+    }
+    nmms_arena_reset(a, mark);
+    return mix64(h_xor ^ (h_sum * 0x9e3779b97f4a7c15ULL) ^ count);
+}
+
 bool nmms_formula_eq(const nmms_formula_t *a, const nmms_formula_t *b) {
     if (a == b) {
         return true;
@@ -167,8 +225,8 @@ static int compile_one_entry(nmms_arena_t *a, nmms_str_t *pool, size_t *count,
     if (fe->pairs_len == 0u) {
         return 0;
     }
-    fe->pair_ant = (uint64_t *)nmms_arena_alloc(a, fe->pairs_len * sizeof(uint64_t));
-    fe->pair_con = (uint64_t *)nmms_arena_alloc(a, fe->pairs_len * sizeof(uint64_t));
+    fe->pair_ant = (uint64_t *)nmms_arena_calloc(a, fe->pairs_len, sizeof(uint64_t));
+    fe->pair_con = (uint64_t *)nmms_arena_calloc(a, fe->pairs_len, sizeof(uint64_t));
     if (fe->pair_ant == NULL || fe->pair_con == NULL) {
         return -2;
     }
@@ -190,9 +248,9 @@ int nmms_compile_base(nmms_arena_t *a, const nmms_base_t *base, nmms_compiled_ba
         out->use_mask = true;
         return 0;
     }
-    nmms_str_t *pool = (nmms_str_t *)nmms_arena_alloc(a, 63u * sizeof(nmms_str_t));
-    nmms_fast_entry_t *fast = (nmms_fast_entry_t *)nmms_arena_alloc(
-        a, base->len * sizeof(nmms_fast_entry_t));
+    nmms_str_t *pool = (nmms_str_t *)nmms_arena_calloc(a, 63u, sizeof(nmms_str_t));
+    nmms_fast_entry_t *fast = (nmms_fast_entry_t *)nmms_arena_calloc(
+        a, base->len, sizeof(nmms_fast_entry_t));
     if (pool == NULL || fast == NULL) {
         return -1;
     }
@@ -275,8 +333,8 @@ bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
         return false;
     }
     nmms_arena_mark_t mark = nmms_arena_mark(a);
-    nmms_str_t *ga = (nmms_str_t *)nmms_arena_alloc(a, seq->ant_len * sizeof(nmms_str_t));
-    nmms_str_t *da = (nmms_str_t *)nmms_arena_alloc(a, seq->con_len * sizeof(nmms_str_t));
+    nmms_str_t *ga = (nmms_str_t *)nmms_arena_calloc(a, seq->ant_len, sizeof(nmms_str_t));
+    nmms_str_t *da = (nmms_str_t *)nmms_arena_calloc(a, seq->con_len, sizeof(nmms_str_t));
     if (ga == NULL || da == NULL) {
         nmms_arena_reset(a, mark);
         return false;
@@ -296,4 +354,149 @@ bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
     }
     nmms_arena_reset(a, mark);
     return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * Deep structured-API input validation (pointers, kinds, cycles, depth, DAG)
+ * -------------------------------------------------------------------------- */
+
+static int validate_str_list(const nmms_str_t *xs, size_t len) {
+    if (len > 0u && xs == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (xs[i].len > 0u && xs[i].data == NULL) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int validate_guard(const nmms_guard_t *g) {
+    if (validate_str_list(g->left, g->left_len) != 0
+        || validate_str_list(g->right, g->right_len) != 0) {
+        return -1;
+    }
+    if (g->pairs_len > 0u && g->pairs == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < g->pairs_len; i++) {
+        if (validate_str_list(g->pairs[i].ant, g->pairs[i].ant_len) != 0
+            || validate_str_list(g->pairs[i].con, g->pairs[i].con_len) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int nmms_validate_base(const nmms_base_t *base) {
+    if (base == NULL || (base->len > 0u && base->entries == NULL)) {
+        return -1;
+    }
+    for (size_t i = 0; i < base->len; i++) {
+        const nmms_entry_t *e = &base->entries[i];
+        if (validate_str_list(e->ant, e->ant_len) != 0
+            || validate_str_list(e->con, e->con_len) != 0) {
+            return -1;
+        }
+        if (e->rob_kind == NMMS_ROB_GUARDED) {
+            if (validate_guard(&e->guard) != 0) {
+                return -1;
+            }
+        } else if (e->rob_kind != NMMS_ROB_EXACT && e->rob_kind != NMMS_ROB_MONOTONE) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    const nmms_formula_t *f;
+    uint8_t stage;
+} vframe_t;
+
+static int validate_formula_node(const nmms_formula_t *f, size_t *rem_conn) {
+    if (f == NULL) {
+        return -1;
+    }
+    if (f->kind == NMMS_ATOM) {
+        return (f->atom.len == 0u || f->atom.data != NULL) ? 0 : -1;
+    }
+    if (f->kind == NMMS_NEG) {
+        if (f->left == NULL || *rem_conn == 0u) {
+            return -1;
+        }
+        (*rem_conn)--;
+        return 0;
+    }
+    if (f->kind == NMMS_CONJ || f->kind == NMMS_DISJ || f->kind == NMMS_IMPL) {
+        if (f->left == NULL || f->right == NULL || *rem_conn == 0u) {
+            return -1;
+        }
+        (*rem_conn)--;
+        return 0;
+    }
+    return -1;
+}
+
+static int validate_formula(const nmms_formula_t *root, size_t *rem_conn) {
+    vframe_t stk[NMMS_MAX_DEPTH + 1u];
+    if (validate_formula_node(root, rem_conn) != 0) {
+        return -1;
+    }
+    size_t sp = 0;
+    stk[sp++] = (vframe_t){root, 0u};
+    while (sp > 0u) {
+        vframe_t *top = &stk[sp - 1u];
+        const nmms_formula_t *f = top->f;
+        const nmms_formula_t *child = NULL;
+        if (f->kind == NMMS_ATOM) {
+            sp--;
+            continue;
+        }
+        if (top->stage == 0u) {
+            top->stage = 1u;
+            child = f->left;
+        } else if (top->stage == 1u && f->kind != NMMS_NEG) {
+            top->stage = 2u;
+            child = f->right;
+        } else {
+            sp--;
+            continue;
+        }
+        if (sp > NMMS_MAX_DEPTH) {
+            return -1;
+        }
+        for (size_t k = 0; k < sp; k++) {
+            if (stk[k].f == child) {
+                return -1;
+            }
+        }
+        if (validate_formula_node(child, rem_conn) != 0) {
+            return -1;
+        }
+        stk[sp++] = (vframe_t){child, 0u};
+    }
+    return 0;
+}
+
+int nmms_validate_sequent(const nmms_sequent_t *seq) {
+    if (seq == NULL) {
+        return -1;
+    }
+    if ((seq->ant_len > 0u && seq->ant == NULL) || (seq->con_len > 0u && seq->con == NULL)) {
+        return -1;
+    }
+    size_t rem_conn = NMMS_MAX_CONN;
+    for (size_t i = 0; i < seq->ant_len; i++) {
+        if (validate_formula(seq->ant[i], &rem_conn) != 0) {
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < seq->con_len; i++) {
+        if (validate_formula(seq->con[i], &rem_conn) != 0) {
+            return -1;
+        }
+    }
+    return 0;
 }

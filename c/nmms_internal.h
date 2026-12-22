@@ -9,6 +9,9 @@
 #include <stdint.h>
 
 #define NMMS_MAX_DEPTH 256u
+#define NMMS_MAX_LINE_BYTES (4u * 1024u * 1024u)
+#define NMMS_MAX_PROOF_STEPS 2000000u
+#define NMMS_MAX_CONN 1000000u
 #define NMMS_ERR_CAP 256u
 
 /* --------------------------------------------------------------------------
@@ -35,8 +38,10 @@ typedef struct {
 void nmms_arena_init(nmms_arena_t *a);
 void nmms_arena_destroy(nmms_arena_t *a);
 void *nmms_arena_alloc(nmms_arena_t *a, size_t size);
+void *nmms_arena_calloc(nmms_arena_t *a, size_t count, size_t elem_size);
 nmms_arena_mark_t nmms_arena_mark(const nmms_arena_t *a);
 void nmms_arena_reset(nmms_arena_t *a, nmms_arena_mark_t mark);
+uint64_t nmms_fnv1a(nmms_str_t s);
 
 /* --------------------------------------------------------------------------
  * Dynamic output buffer
@@ -105,6 +110,7 @@ struct nmms_json {
 };
 
 bool nmms_valid_utf8(const char *s, size_t len);
+void nmms_utf8_trunc(char *buf);
 int nmms_prescan(const char *s, size_t len, size_t max_depth, char *err, size_t err_cap);
 int nmms_json_parse(nmms_arena_t *a, const char *s, size_t len,
                     nmms_json_t **out, char *err);
@@ -138,6 +144,8 @@ typedef struct {
     size_t len;
     nmms_str_t *language;
     size_t lang_len;
+    size_t *lang_slots;
+    size_t lang_cap;
     bool has_language;
 } nmms_parsed_base_t;
 
@@ -156,6 +164,7 @@ bool nmms_str_eq(nmms_str_t a, nmms_str_t b);
 bool nmms_str_in(nmms_str_t needle, const nmms_str_t *hay, size_t len);
 bool nmms_str_subset(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen);
 bool nmms_str_set_eq(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen);
+uint64_t nmms_str_set_hash(nmms_arena_t *a, const nmms_str_t *xs, size_t len);
 bool nmms_formula_eq(const nmms_formula_t *a, const nmms_formula_t *b);
 bool nmms_formula_in(const nmms_formula_t *phi, const nmms_formula_t *const *list, size_t len);
 bool nmms_all_atomic(const nmms_formula_t *const *fs, size_t len);
@@ -182,13 +191,15 @@ typedef struct {
     nmms_fast_entry_t *fast;
 } nmms_compiled_base_t;
 
+int nmms_validate_base(const nmms_base_t *base);
+int nmms_validate_sequent(const nmms_sequent_t *seq);
 int nmms_compile_base(nmms_arena_t *a, const nmms_base_t *base, nmms_compiled_base_t *out);
 bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb, const nmms_sequent_t *seq);
 int nmms_prove_and_refute(nmms_arena_t *a, const nmms_compiled_base_t *cb,
                           const nmms_sequent_t *seq, nmms_eval_out_t *out);
-bool nmms_fast_prove(nmms_arena_t *a, const nmms_compiled_base_t *cb, const nmms_sequent_t *seq);
-bool nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
-                     const nmms_cert_t *cert, const nmms_sequent_t *seq);
+int nmms_fast_prove(nmms_arena_t *a, const nmms_compiled_base_t *cb, const nmms_sequent_t *seq);
+int nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
+                    const nmms_cert_t *cert, const nmms_sequent_t *seq);
 int nmms_compute_degree(nmms_arena_t *a, const nmms_base_t *base, const nmms_q01_t *weights,
                         const nmms_sequent_t *seq, nmms_q01_t *out_deg);
 
@@ -203,11 +214,11 @@ typedef struct {
     const nmms_formula_t *claim;
 } nmms_closure_req_t;
 
-/* Closure checking helpers (c/nmms_core.c & c/nmms_wire.c) */
+/* Closure checking helpers (c/nmms_base.c & c/nmms_wire.c) */
 bool nmms_entry_fires_on(const nmms_entry_t *e, const nmms_str_t *cl, size_t cl_len);
-bool nmms_check_derivation(nmms_arena_t *a, const nmms_closure_req_t *req, char *reason_out);
-bool nmms_check_closure_refutation(nmms_arena_t *a, const nmms_closure_req_t *req,
-                                   char *reason_out);
+int nmms_check_derivation(nmms_arena_t *a, const nmms_closure_req_t *req, char *reason_out);
+int nmms_check_closure_refutation(nmms_arena_t *a, const nmms_closure_req_t *req,
+                                  char *reason_out);
 
 /* Parsing helpers shared with c/nmms_wire.c */
 int nmms_parse_str_list(nmms_arena_t *a, const nmms_json_t *j, nmms_str_t **out,

@@ -8,7 +8,11 @@
 
 static bool jstr_eq(nmms_str_t s, const char *lit) {
     size_t n = strlen(lit);
-    return s.len == n && memcmp(s.data, lit, n) == 0;
+    return s.len == n && (n == 0u || memcmp(s.data, lit, n) == 0);
+}
+
+static int clamp_err_len(size_t n) {
+    return (int)(n < NMMS_ERR_CAP ? n : NMMS_ERR_CAP);
 }
 
 int nmms_parse_str_list(nmms_arena_t *a, const nmms_json_t *j, nmms_str_t **out,
@@ -19,7 +23,7 @@ int nmms_parse_str_list(nmms_arena_t *a, const nmms_json_t *j, nmms_str_t **out,
     }
     nmms_str_t *xs = NULL;
     if (j->len > 0u) {
-        xs = (nmms_str_t *)nmms_arena_alloc(a, j->len * sizeof(nmms_str_t));
+        xs = (nmms_str_t *)nmms_arena_calloc(a, j->len, sizeof(nmms_str_t));
         if (xs == NULL) {
             snprintf(err, NMMS_ERR_CAP, "out of memory");
             return -1;
@@ -118,7 +122,7 @@ static int parse_excl_pairs(nmms_arena_t *a, const nmms_json_t *u, nmms_excl_pai
     }
     nmms_excl_pair_t *ps = NULL;
     if (pj->len > 0u) {
-        ps = (nmms_excl_pair_t *)nmms_arena_alloc(a, pj->len * sizeof(nmms_excl_pair_t));
+        ps = (nmms_excl_pair_t *)nmms_arena_calloc(a, pj->len, sizeof(nmms_excl_pair_t));
         if (ps == NULL) {
             snprintf(err, NMMS_ERR_CAP, "out of memory");
             return -1;
@@ -147,6 +151,28 @@ static int parse_excl_pairs(nmms_arena_t *a, const nmms_json_t *u, nmms_excl_pai
     return 0;
 }
 
+static int parse_unless(nmms_arena_t *a, const nmms_json_t *u, nmms_guard_t *g, char *err) {
+    memset(g, 0, sizeof(*g));
+    if (u == NULL || u->type == NMMS_J_NULL) {
+        return 0;
+    }
+    if (u->type != NMMS_J_OBJ) {
+        snprintf(err, NMMS_ERR_CAP, "unless must be an object");
+        return -1;
+    }
+    nmms_str_t *left = NULL, *right = NULL;
+    nmms_excl_pair_t *pairs = NULL;
+    if (opt_str_list(a, u, "antecedent", &left, &g->left_len, err) != 0
+        || opt_str_list(a, u, "consequent", &right, &g->right_len, err) != 0
+        || parse_excl_pairs(a, u, &pairs, &g->pairs_len, err) != 0) {
+        return -1;
+    }
+    g->left = left;
+    g->right = right;
+    g->pairs = pairs;
+    return 0;
+}
+
 static int parse_robustness(nmms_arena_t *a, const nmms_json_t *j, nmms_entry_t *e, char *err) {
     nmms_str_t kind = {"exact", 5u};
     const nmms_json_t *u = NULL;
@@ -169,22 +195,8 @@ static int parse_robustness(nmms_arena_t *a, const nmms_json_t *j, nmms_entry_t 
         return -1;
     }
     nmms_guard_t g;
-    memset(&g, 0, sizeof(g));
-    if (u != NULL && u->type != NMMS_J_NULL) {
-        if (u->type != NMMS_J_OBJ) {
-            snprintf(err, NMMS_ERR_CAP, "unless must be an object");
-            return -1;
-        }
-        nmms_str_t *left = NULL, *right = NULL;
-        nmms_excl_pair_t *pairs = NULL;
-        if (opt_str_list(a, u, "antecedent", &left, &g.left_len, err) != 0
-            || opt_str_list(a, u, "consequent", &right, &g.right_len, err) != 0
-            || parse_excl_pairs(a, u, &pairs, &g.pairs_len, err) != 0) {
-            return -1;
-        }
-        g.left = left;
-        g.right = right;
-        g.pairs = pairs;
+    if (parse_unless(a, u, &g, err) != 0) {
+        return -1;
     }
     bool has_def = (g.left_len > 0u || g.right_len > 0u || g.pairs_len > 0u);
     if (jstr_eq(kind, "guarded")) {
@@ -196,13 +208,16 @@ static int parse_robustness(nmms_arena_t *a, const nmms_json_t *j, nmms_entry_t 
         if (has_def) {
             snprintf(err, NMMS_ERR_CAP,
                      "defeaters (unless) are only meaningful for guarded entries, not %.*s",
-                     (int)kind.len, kind.data);
+                     clamp_err_len(kind.len), kind.data);
+            nmms_utf8_trunc(err);
             return -1;
         }
         e->rob_kind = jstr_eq(kind, "exact") ? NMMS_ROB_EXACT : NMMS_ROB_MONOTONE;
         return 0;
     }
-    snprintf(err, NMMS_ERR_CAP, "unknown robustness kind %.*s", (int)kind.len, kind.data);
+    snprintf(err, NMMS_ERR_CAP, "unknown robustness kind %.*s",
+             clamp_err_len(kind.len), kind.data);
+    nmms_utf8_trunc(err);
     return -1;
 }
 
@@ -239,6 +254,103 @@ static int parse_base_entry(nmms_arena_t *a, const nmms_json_t *ej, nmms_entry_t
     return 0;
 }
 
+typedef struct {
+    uint64_t hash;
+    size_t idx;
+} dup_slot_t;
+
+static int build_lang_index(nmms_arena_t *a, nmms_parsed_base_t *pb, char *err) {
+    if (!pb->has_language || pb->lang_len <= 32u) {
+        return 0;
+    }
+    if (pb->lang_len > SIZE_MAX / 4u) {
+        a->oom = 1;
+        snprintf(err, NMMS_ERR_CAP, "out of memory");
+        return -1;
+    }
+    size_t cap = 64u;
+    while (cap < pb->lang_len * 2u) {
+        cap *= 2u;
+    }
+    size_t *slots = (size_t *)nmms_arena_calloc(a, cap, sizeof(size_t));
+    if (slots == NULL) {
+        snprintf(err, NMMS_ERR_CAP, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < pb->lang_len; i++) {
+        size_t idx = (size_t)(nmms_fnv1a(pb->language[i]) & (cap - 1u));
+        while (slots[idx] != 0u && !nmms_str_eq(pb->language[slots[idx] - 1u], pb->language[i])) {
+            idx = (idx + 1u) & (cap - 1u);
+        }
+        if (slots[idx] == 0u) {
+            slots[idx] = i + 1u;
+        }
+    }
+    pb->lang_slots = slots;
+    pb->lang_cap = cap;
+    return 0;
+}
+
+static int check_base_dups(nmms_arena_t *a, const nmms_entry_t *entries, size_t len, char *err) {
+    if (len <= 16u) {
+        for (size_t i = 0; i < len; i++) {
+            for (size_t k = i + 1u; k < len; k++) {
+                if (nmms_str_set_eq(entries[i].ant, entries[i].ant_len,
+                                    entries[k].ant, entries[k].ant_len)
+                    && nmms_str_set_eq(entries[i].con, entries[i].con_len,
+                                       entries[k].con, entries[k].con_len)) {
+                    snprintf(err, NMMS_ERR_CAP, "the base lists a pair more than once");
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (len > SIZE_MAX / 4u) {
+        a->oom = 1;
+        snprintf(err, NMMS_ERR_CAP, "out of memory");
+        return -1;
+    }
+    size_t cap = 32u;
+    while (cap < len * 2u) {
+        cap *= 2u;
+    }
+    nmms_arena_mark_t mark = nmms_arena_mark(a);
+    dup_slot_t *slots = (dup_slot_t *)nmms_arena_calloc(a, cap, sizeof(dup_slot_t));
+    if (slots == NULL) {
+        snprintf(err, NMMS_ERR_CAP, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint64_t ah = nmms_str_set_hash(a, entries[i].ant, entries[i].ant_len);
+        uint64_t ch = nmms_str_set_hash(a, entries[i].con, entries[i].con_len);
+        if (a->oom) {
+            nmms_arena_reset(a, mark);
+            snprintf(err, NMMS_ERR_CAP, "out of memory");
+            return -1;
+        }
+        uint64_t h = ah ^ (ch * 0x517cc1b727220a95ULL + 0x9e3779b97f4a7c15ULL);
+        size_t idx = (size_t)(h & (cap - 1u));
+        while (slots[idx].idx != 0u) {
+            if (slots[idx].hash == h) {
+                const nmms_entry_t *prev = &entries[slots[idx].idx - 1u];
+                if (nmms_str_set_eq(prev->ant, prev->ant_len, entries[i].ant, entries[i].ant_len)
+                    && nmms_str_set_eq(prev->con, prev->con_len,
+                                       entries[i].con, entries[i].con_len)) {
+                    nmms_arena_reset(a, mark);
+                    snprintf(err, NMMS_ERR_CAP, "the base lists a pair more than once");
+                    return -1;
+                }
+            }
+            idx = (idx + 1u) & (cap - 1u);
+        }
+        slots[idx].hash = h;
+        slots[idx].idx = i + 1u;
+    }
+    nmms_arena_reset(a, mark);
+    return 0;
+}
+
 int nmms_parse_base(nmms_arena_t *a, const nmms_json_t *j, nmms_parsed_base_t *out, char *err) {
     memset(out, 0, sizeof(*out));
     const nmms_json_t *cs = nmms_json_field(j, "consequences");
@@ -256,12 +368,15 @@ int nmms_parse_base(nmms_arena_t *a, const nmms_json_t *j, nmms_parsed_base_t *o
             return -1;
         }
         out->has_language = true;
+        if (build_lang_index(a, out, err) != 0) {
+            return -1;
+        }
     }
     out->len = cs->len;
     if (cs->len > 0u) {
-        out->entries = (nmms_entry_t *)nmms_arena_alloc(a, cs->len * sizeof(nmms_entry_t));
-        out->weights = (nmms_q01_t *)nmms_arena_alloc(a, cs->len * sizeof(nmms_q01_t));
-        out->has_weight = (bool *)nmms_arena_alloc(a, cs->len * sizeof(bool));
+        out->entries = (nmms_entry_t *)nmms_arena_calloc(a, cs->len, sizeof(nmms_entry_t));
+        out->weights = (nmms_q01_t *)nmms_arena_calloc(a, cs->len, sizeof(nmms_q01_t));
+        out->has_weight = (bool *)nmms_arena_calloc(a, cs->len, sizeof(bool));
         if (!out->entries || !out->weights || !out->has_weight) {
             snprintf(err, NMMS_ERR_CAP, "out of memory");
             return -1;
@@ -272,159 +387,34 @@ int nmms_parse_base(nmms_arena_t *a, const nmms_json_t *j, nmms_parsed_base_t *o
                              &out->weights[i], &out->has_weight[i], err) != 0) {
             return -1;
         }
-    }
-    for (size_t i = 0; i < out->len; i++) {
-        const nmms_entry_t *e = &out->entries[i];
-        if (nmms_check_lang_atoms(out, "the base", e->ant, e->ant_len, err) != 0
-            || nmms_check_lang_atoms(out, "the base", e->con, e->con_len, err) != 0) {
-            return -1;
-        }
-        for (size_t k = i + 1u; k < out->len; k++) {
-            const nmms_entry_t *e2 = &out->entries[k];
-            if (nmms_str_set_eq(e->ant, e->ant_len, e2->ant, e2->ant_len)
-                && nmms_str_set_eq(e->con, e->con_len, e2->con, e2->con_len)) {
-                snprintf(err, NMMS_ERR_CAP, "the base lists a pair more than once");
-                return -1;
-            }
-        }
-    }
-    return 0;
-}
-
-static int rule_arity(bool left, const nmms_formula_t *phi) {
-    switch (phi->kind) {
-    case NMMS_ATOM: return -1;
-    case NMMS_NEG:  return 1;
-    case NMMS_IMPL: return left ? 3 : 1;
-    case NMMS_CONJ: return left ? 1 : 3;
-    case NMMS_DISJ: return left ? 3 : 1;
-    }
-    return -1;
-}
-
-static int parse_cert_ax(nmms_arena_t *a, const nmms_json_t *j, const nmms_json_t *axv,
-                         const nmms_cert_t **out, char *err) {
-    if (axv->type != NMMS_J_BOOL || !axv->bval) {
-        snprintf(err, NMMS_ERR_CAP, "\"ax\" must be true");
-        return -1;
-    }
-    if (nmms_json_field(j, "side") != NULL) {
-        snprintf(err, NMMS_ERR_CAP, "a certificate node has \"ax\" or \"side\", not both");
-        return -1;
-    }
-    if (j->len != 1u) {
-        snprintf(err, NMMS_ERR_CAP, "an \"ax\" leaf has no other keys");
-        return -1;
-    }
-    nmms_cert_t *c = (nmms_cert_t *)nmms_arena_alloc(a, sizeof(*c));
-    if (c == NULL) {
-        snprintf(err, NMMS_ERR_CAP, "out of memory");
-        return -1;
-    }
-    memset(c, 0, sizeof(*c));
-    c->is_ax = true;
-    *out = c;
-    return 0;
-}
-
-static int parse_cert_side(const nmms_json_t *j, bool *left_out, char *err) {
-    for (size_t i = 0; i < j->len; i++) {
-        nmms_str_t k = j->kvs[i].key;
-        if (!jstr_eq(k, "side") && !jstr_eq(k, "principal")
-            && !jstr_eq(k, "keep") && !jstr_eq(k, "premises")) {
-            snprintf(err, NMMS_ERR_CAP, "unknown key %.*s in a certificate node",
-                     (int)k.len, k.data);
+        if (nmms_check_lang_atoms(out, "the base", out->entries[i].ant,
+                                  out->entries[i].ant_len, err) != 0
+            || nmms_check_lang_atoms(out, "the base", out->entries[i].con,
+                                     out->entries[i].con_len, err) != 0) {
             return -1;
         }
     }
-    const nmms_json_t *sj = nmms_json_field(j, "side");
-    if (sj == NULL) {
-        snprintf(err, NMMS_ERR_CAP, "a certificate node needs \"ax\": true or a \"side\"");
-        return -1;
-    }
-    if (sj->type == NMMS_J_STR && jstr_eq(sj->sval, "L")) {
-        *left_out = true;
-        return 0;
-    }
-    if (sj->type == NMMS_J_STR && jstr_eq(sj->sval, "R")) {
-        *left_out = false;
-        return 0;
-    }
-    snprintf(err, NMMS_ERR_CAP, "certificate side must be \"L\" or \"R\"");
-    return -1;
-}
-
-static int parse_cert_premises(nmms_arena_t *a, const nmms_json_t *pj, nmms_cert_t *node,
-                               char *err) {
-    if (pj == NULL || pj->type != NMMS_J_ARR) {
-        snprintf(err, NMMS_ERR_CAP, "array expected");
-        return -1;
-    }
-    for (size_t i = 0; i < pj->len; i++) {
-        const nmms_cert_t *sub = NULL;
-        if (nmms_parse_cert(a, pj->items[i], &sub, err) != 0) {
-            return -1;
-        }
-        if (i < 3u) {
-            node->c[i] = sub;
-        }
-    }
-    int ar = rule_arity(node->left, node->principal);
-    if (ar < 0) {
-        snprintf(err, NMMS_ERR_CAP,
-                 "the principal of a rule node must be a complex sentence (an atom has no rule)");
-        return -1;
-    }
-    if (pj->len != (size_t)ar) {
-        snprintf(err, NMMS_ERR_CAP, "certificate node needs %d premises, got %zu", ar, pj->len);
-        return -1;
-    }
-    return 0;
-}
-
-int nmms_parse_cert(nmms_arena_t *a, const nmms_json_t *j, const nmms_cert_t **out, char *err) {
-    if (j == NULL || j->type != NMMS_J_OBJ) {
-        snprintf(err, NMMS_ERR_CAP, "a certificate node must be an object");
-        return -1;
-    }
-    const nmms_json_t *axv = nmms_json_field(j, "ax");
-    if (axv != NULL) {
-        return parse_cert_ax(a, j, axv, out, err);
-    }
-    bool left = false;
-    const nmms_formula_t *phi = NULL;
-    if (parse_cert_side(j, &left, err) != 0
-        || nmms_parse_formula(a, nmms_json_field(j, "principal"), &phi, err) != 0) {
-        return -1;
-    }
-    bool keep = false;
-    const nmms_json_t *kj = nmms_json_field(j, "keep");
-    if (kj != NULL) {
-        if (kj->type != NMMS_J_BOOL) {
-            snprintf(err, NMMS_ERR_CAP, "keep must be a boolean");
-            return -1;
-        }
-        keep = kj->bval;
-    }
-    nmms_cert_t *node = (nmms_cert_t *)nmms_arena_alloc(a, sizeof(*node));
-    if (node == NULL) {
-        snprintf(err, NMMS_ERR_CAP, "out of memory");
-        return -1;
-    }
-    memset(node, 0, sizeof(*node));
-    node->left = left;
-    node->principal = phi;
-    node->keep = keep;
-    if (parse_cert_premises(a, nmms_json_field(j, "premises"), node, err) != 0) {
-        return -1;
-    }
-    *out = node;
-    return 0;
+    return check_base_dups(a, out->entries, out->len, err);
 }
 
 /* --------------------------------------------------------------------------
  * Language membership validators
  * -------------------------------------------------------------------------- */
+
+static bool lang_contains(const nmms_parsed_base_t *pb, nmms_str_t atom) {
+    if (pb->lang_slots != NULL) {
+        size_t mask = pb->lang_cap - 1u;
+        size_t idx = (size_t)(nmms_fnv1a(atom) & mask);
+        while (pb->lang_slots[idx] != 0u) {
+            if (nmms_str_eq(pb->language[pb->lang_slots[idx] - 1u], atom)) {
+                return true;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        return false;
+    }
+    return nmms_str_in(atom, pb->language, pb->lang_len);
+}
 
 int nmms_check_lang_atoms(const nmms_parsed_base_t *pb, const char *what,
                           const nmms_str_t *atoms, size_t len, char *err) {
@@ -432,16 +422,10 @@ int nmms_check_lang_atoms(const nmms_parsed_base_t *pb, const char *what,
         return 0;
     }
     for (size_t i = 0; i < len; i++) {
-        bool found = false;
-        for (size_t j = 0; j < pb->lang_len; j++) {
-            if (nmms_str_eq(atoms[i], pb->language[j])) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (!lang_contains(pb, atoms[i])) {
             snprintf(err, NMMS_ERR_CAP, "atom %.*s in %s is not in the base's language",
-                     (int)atoms[i].len, atoms[i].data, what);
+                     clamp_err_len(atoms[i].len), atoms[i].data, what);
+            nmms_utf8_trunc(err);
             return -1;
         }
     }
@@ -469,22 +453,6 @@ int nmms_check_lang_formulas(const nmms_parsed_base_t *pb, const char *what,
     }
     for (size_t i = 0; i < len; i++) {
         if (check_lang_formula(pb, what, fs[i], err) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-int nmms_check_lang_cert(const nmms_parsed_base_t *pb, const nmms_cert_t *c, char *err) {
-    if (!pb->has_language || c == NULL || c->is_ax) {
-        return 0;
-    }
-    if (check_lang_formula(pb, "the certificate", c->principal, err) != 0) {
-        return -1;
-    }
-    int ar = rule_arity(c->left, c->principal);
-    for (int i = 0; i < ar; i++) {
-        if (nmms_check_lang_cert(pb, c->c[i], err) != 0) {
             return -1;
         }
     }

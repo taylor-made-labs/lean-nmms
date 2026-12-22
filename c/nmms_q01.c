@@ -65,6 +65,22 @@ void *nmms_arena_alloc(nmms_arena_t *a, size_t size) {
     return ptr;
 }
 
+void *nmms_arena_calloc(nmms_arena_t *a, size_t count, size_t elem_size) {
+    if (a->oom) {
+        return NULL;
+    }
+    if (elem_size != 0u && count > SIZE_MAX / elem_size) {
+        a->oom = 1;
+        return NULL;
+    }
+    size_t total = count * elem_size;
+    void *ptr = nmms_arena_alloc(a, total);
+    if (ptr != NULL && total > 0u) {
+        memset(ptr, 0, total);
+    }
+    return ptr;
+}
+
 nmms_arena_mark_t nmms_arena_mark(const nmms_arena_t *a) {
     nmms_arena_mark_t m;
     m.slab = a->head;
@@ -81,6 +97,15 @@ void nmms_arena_reset(nmms_arena_t *a, nmms_arena_mark_t mark) {
     if (a->head != NULL) {
         a->head->used = mark.used;
     }
+}
+
+uint64_t nmms_fnv1a(nmms_str_t s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < s.len; i++) {
+        h ^= (uint64_t)(unsigned char)s.data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 /* --------------------------------------------------------------------------

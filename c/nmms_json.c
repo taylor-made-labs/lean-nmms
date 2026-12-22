@@ -273,7 +273,7 @@ static int parse_array(jparser_t *p, nmms_json_t *node) {
             return -1;
         }
     }
-    node->items = (nmms_json_t **)nmms_arena_alloc(p->a, count * sizeof(nmms_json_t *));
+    node->items = (nmms_json_t **)nmms_arena_calloc(p->a, count, sizeof(nmms_json_t *));
     if (node->items == NULL) {
         return -1;
     }
@@ -344,7 +344,7 @@ static int parse_object(jparser_t *p, nmms_json_t *node) {
             return -1;
         }
     }
-    node->kvs = (nmms_jkv_t *)nmms_arena_alloc(p->a, count * sizeof(nmms_jkv_t));
+    node->kvs = (nmms_jkv_t *)nmms_arena_calloc(p->a, count, sizeof(nmms_jkv_t));
     if (node->kvs == NULL) {
         return -1;
     }
@@ -402,15 +402,6 @@ static nmms_json_t *parse_value(jparser_t *p) {
     return NULL;
 }
 
-static uint64_t fnv1a(nmms_str_t s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < s.len; i++) {
-        h ^= (uint64_t)(unsigned char)s.data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
     if (obj->len <= 16u) {
         for (size_t i = 0; i < obj->len; i++) {
@@ -422,18 +413,21 @@ static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
         }
         return 0;
     }
+    if (obj->len > SIZE_MAX / 4u) {
+        a->oom = 1;
+        return -1;
+    }
     size_t cap = 32u;
     while (cap < obj->len * 2u) {
         cap *= 2u;
     }
     nmms_arena_mark_t mark = nmms_arena_mark(a);
-    size_t *slots = (size_t *)nmms_arena_alloc(a, cap * sizeof(size_t));
+    size_t *slots = (size_t *)nmms_arena_calloc(a, cap, sizeof(size_t));
     if (slots == NULL) {
         return -1;
     }
-    memset(slots, 0, cap * sizeof(size_t));
     for (size_t i = 0; i < obj->len; i++) {
-        size_t idx = (size_t)(fnv1a(obj->kvs[i].key) & (cap - 1u));
+        size_t idx = (size_t)(nmms_fnv1a(obj->kvs[i].key) & (cap - 1u));
         while (slots[idx] != 0u) {
             if (nmms_str_eq(obj->kvs[slots[idx] - 1u].key, obj->kvs[i].key)) {
                 nmms_arena_reset(a, mark);

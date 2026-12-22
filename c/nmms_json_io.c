@@ -52,6 +52,34 @@ bool nmms_valid_utf8(const char *s, size_t len) {
     return true;
 }
 
+void nmms_utf8_trunc(char *buf) {
+    if (buf == NULL) {
+        return;
+    }
+    size_t len = strlen(buf);
+    if (len == 0u) {
+        return;
+    }
+    size_t i = len - 1u;
+    while (i > 0u && ((unsigned char)buf[i] & 0xc0u) == 0x80u) {
+        i--;
+    }
+    unsigned char lead = (unsigned char)buf[i];
+    size_t need = 0u;
+    if ((lead & 0x80u) == 0x00u) {
+        need = 1u;
+    } else if ((lead & 0xe0u) == 0xc0u) {
+        need = 2u;
+    } else if ((lead & 0xf0u) == 0xe0u) {
+        need = 3u;
+    } else if ((lead & 0xf8u) == 0xf0u) {
+        need = 4u;
+    }
+    if (need == 0u || len - i < need) {
+        buf[i] = '\0';
+    }
+}
+
 static int hex_val(unsigned char b) {
     if (b >= '0' && b <= '9') {
         return (int)(b - '0');
@@ -209,36 +237,101 @@ static int kv_cmp(const void *pa, const void *pb) {
     return (a->key.len < b->key.len) ? -1 : ((a->key.len > b->key.len) ? 1 : 0);
 }
 
-static int write_canonical_int(nmms_str_t raw, nmms_buf_t *out, char *err) {
+typedef struct {
+    bool neg;
+    const char *int_p;
+    size_t int_len;
+    const char *frac_p;
+    size_t frac_len;
+    long net_exp;
+} canon_num_t;
+
+static int parse_canon_num(nmms_str_t raw, canon_num_t *cn) {
+    memset(cn, 0, sizeof(*cn));
     size_t i = 0;
-    bool neg = false;
     if (i < raw.len && raw.data[i] == '-') {
-        neg = true;
+        cn->neg = true;
         i++;
     }
-    size_t int_start = i;
+    cn->int_p = raw.data + i;
     while (i < raw.len && raw.data[i] >= '0' && raw.data[i] <= '9') {
         i++;
     }
+    cn->int_len = (size_t)((raw.data + i) - cn->int_p);
+    if (cn->int_len == 0u) {
+        return -1;
+    }
+    if (i < raw.len && raw.data[i] == '.') {
+        i++;
+        cn->frac_p = raw.data + i;
+        while (i < raw.len && raw.data[i] >= '0' && raw.data[i] <= '9') {
+            i++;
+        }
+        cn->frac_len = (size_t)((raw.data + i) - cn->frac_p);
+        if (cn->frac_len == 0u || cn->frac_len > 1000000u) {
+            return -1;
+        }
+    }
+    long exp_val = 0;
+    if (i < raw.len && (raw.data[i] == 'e' || raw.data[i] == 'E')) {
+        i++;
+        bool eneg = false;
+        if (i < raw.len && (raw.data[i] == '+' || raw.data[i] == '-')) {
+            eneg = (raw.data[i] == '-');
+            i++;
+        }
+        size_t estart = i;
+        while (i < raw.len && raw.data[i] >= '0' && raw.data[i] <= '9') {
+            if (exp_val < 1000000L) {
+                exp_val = exp_val * 10L + (long)(raw.data[i] - '0');
+            }
+            i++;
+        }
+        if (i == estart) {
+            return -1;
+        }
+        if (eneg) {
+            exp_val = -exp_val;
+        }
+    }
     if (i != raw.len) {
+        return -1;
+    }
+    cn->net_exp = exp_val - (long)cn->frac_len;
+    return (cn->net_exp >= 0L && cn->net_exp <= 1000L) ? 0 : -1;
+}
+
+static int write_canonical_int(nmms_str_t raw, nmms_buf_t *out, char *err) {
+    canon_num_t cn;
+    if (parse_canon_num(raw, &cn) != 0) {
         snprintf(err, NMMS_ERR_CAP, "only integer numbers can be hashed canonically");
         return -1;
     }
-    size_t dlen = i - int_start;
-    bool all_zero = true;
-    for (size_t k = 0; k < dlen; k++) {
-        if (raw.data[int_start + k] != '0') {
-            all_zero = false;
-            break;
-        }
+    size_t iz = 0;
+    while (iz < cn.int_len && cn.int_p[iz] == '0') {
+        iz++;
     }
-    if (all_zero) {
+    size_t fz = 0;
+    while (fz < cn.frac_len && cn.frac_p[fz] == '0') {
+        fz++;
+    }
+    if (iz == cn.int_len && fz == cn.frac_len) {
         nmms_buf_putc(out, '0');
-    } else {
-        if (neg) {
-            nmms_buf_putc(out, '-');
+        return 0;
+    }
+    if (cn.neg) {
+        nmms_buf_putc(out, '-');
+    }
+    if (iz < cn.int_len) {
+        nmms_buf_put(out, cn.int_p + iz, cn.int_len - iz);
+        if (cn.frac_len > 0u) {
+            nmms_buf_put(out, cn.frac_p, cn.frac_len);
         }
-        nmms_buf_put(out, raw.data + int_start, dlen);
+    } else {
+        nmms_buf_put(out, cn.frac_p + fz, cn.frac_len - fz);
+    }
+    for (long z = 0; z < cn.net_exp; z++) {
+        nmms_buf_putc(out, '0');
     }
     return 0;
 }
@@ -272,7 +365,7 @@ int nmms_json_write_canonical(nmms_arena_t *a, const nmms_json_t *j, nmms_buf_t 
         nmms_arena_mark_t mark = nmms_arena_mark(a);
         nmms_jkv_t *sorted = NULL;
         if (j->len > 0u) {
-            sorted = (nmms_jkv_t *)nmms_arena_alloc(a, j->len * sizeof(nmms_jkv_t));
+            sorted = (nmms_jkv_t *)nmms_arena_calloc(a, j->len, sizeof(nmms_jkv_t));
             if (sorted == NULL) {
                 snprintf(err, NMMS_ERR_CAP, "out of memory");
                 return -1;

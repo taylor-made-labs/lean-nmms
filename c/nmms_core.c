@@ -1,198 +1,224 @@
 /*
- * nmms_core.c — NMMS rule decomposition, non-backtracking fastProve, findRefute + refute,
- *               certificate checker, possibilistic degree?, and closure verification.
+ * nmms_core.c — Iterative O(1)-stack fastProve + findRefute, in-place refute
+ *               verification, and possibilistic cut / degree?.
  */
 
 #include "nmms_internal.h"
-#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-static size_t formula_conn(const nmms_formula_t *f) {
-    if (f->kind == NMMS_ATOM) {
-        return 0u;
-    }
-    if (f->kind == NMMS_NEG) {
-        return 1u + formula_conn(f->left);
-    }
-    return 1u + formula_conn(f->left) + formula_conn(f->right);
-}
-
-static size_t seq_measure(const nmms_sequent_t *seq) {
-    size_t m = 0;
-    for (size_t i = 0; i < seq->ant_len; i++) {
-        m += formula_conn(seq->ant[i]);
-    }
-    for (size_t i = 0; i < seq->con_len; i++) {
-        m += formula_conn(seq->con[i]);
-    }
-    return m;
-}
-
 /* --------------------------------------------------------------------------
- * Premise construction matching LeanNmms/Decide.lean & Certificate.lean
+ * Iterative O(1)-stack worklist helpers (reverse-order vectors for O(1) cons)
  * -------------------------------------------------------------------------- */
 
-static const nmms_formula_t **prepend1(nmms_arena_t *a, const nmms_formula_t *f,
-                                       const nmms_formula_t *const *rest, size_t rlen) {
-    const nmms_formula_t **out = (const nmms_formula_t **)nmms_arena_alloc(
-        a, (rlen + 1u) * sizeof(const nmms_formula_t *));
-    if (out == NULL) {
-        return NULL;
-    }
-    out[0] = f;
-    if (rlen > 0u) {
-        memcpy(out + 1u, rest, rlen * sizeof(const nmms_formula_t *));
-    }
-    return out;
-}
-
-static const nmms_formula_t **prepend2(nmms_arena_t *a, const nmms_formula_t *f1,
-                                       const nmms_formula_t *f2,
-                                       const nmms_formula_t *const *rest, size_t rlen) {
-    const nmms_formula_t **out = (const nmms_formula_t **)nmms_arena_alloc(
-        a, (rlen + 2u) * sizeof(const nmms_formula_t *));
-    if (out == NULL) {
-        return NULL;
-    }
-    out[0] = f1;
-    out[1] = f2;
-    if (rlen > 0u) {
-        memcpy(out + 2u, rest, rlen * sizeof(const nmms_formula_t *));
-    }
-    return out;
-}
-
-static const nmms_formula_t **build_ctx(nmms_arena_t *a, const nmms_formula_t *const *side,
-                                        size_t len, const nmms_formula_t *phi,
-                                        bool keep, size_t *out_len) {
-    if (keep) {
-        *out_len = len;
-        return (const nmms_formula_t **)side;
-    }
-    const nmms_formula_t **out = (const nmms_formula_t **)nmms_arena_alloc(
-        a, len * sizeof(const nmms_formula_t *));
-    if (out == NULL) {
-        return NULL;
-    }
-    size_t n = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (!nmms_formula_eq(side[i], phi)) {
-            out[n++] = side[i];
-        }
-    }
-    *out_len = n;
-    return out;
-}
+typedef struct {
+    const nmms_formula_t **items;
+    size_t len;
+    size_t cap;
+} fvec_t;
 
 typedef struct {
     bool left;
-    bool keep;
     const nmms_formula_t *phi;
-} rule_spec_t;
+    uint8_t next_idx;
+    size_t trace_len;
+    nmms_arena_mark_t arena_mark;
+    const nmms_formula_t **snap_ant;
+    size_t snap_ant_len;
+    const nmms_formula_t **snap_con;
+    size_t snap_con_len;
+} branch_frame_t;
 
-static int build_premises_left(nmms_arena_t *a, const nmms_sequent_t *seq,
-                               const nmms_formula_t *phi, const nmms_formula_t *const *ctx,
-                               size_t clen, nmms_sequent_t out[3]) {
-    if (phi->kind == NMMS_NEG) {
-        out[0] = (nmms_sequent_t){ctx, clen, prepend1(a, phi->left, seq->con, seq->con_len),
-                                  seq->con_len + 1u};
-        return (out[0].con != NULL) ? 1 : -1;
+typedef struct {
+    branch_frame_t *items;
+    size_t len;
+    size_t cap;
+} frame_vec_t;
+
+typedef struct {
+    nmms_step_t *items;
+    size_t len;
+    size_t cap;
+} step_vec_t;
+
+static void *checked_grow(void *ptr, size_t *cap, size_t need, size_t elem_size) {
+    if (need <= *cap) {
+        return ptr;
     }
-    if (phi->kind == NMMS_CONJ) {
-        out[0] = (nmms_sequent_t){prepend2(a, phi->left, phi->right, ctx, clen), clen + 2u,
-                                  seq->con, seq->con_len};
-        return (out[0].ant != NULL) ? 1 : -1;
-    }
-    if (phi->kind == NMMS_DISJ) {
-        out[0] = (nmms_sequent_t){prepend1(a, phi->left, ctx, clen), clen + 1u,
-                                  seq->con, seq->con_len};
-        out[1] = (nmms_sequent_t){prepend1(a, phi->right, ctx, clen), clen + 1u,
-                                  seq->con, seq->con_len};
-        out[2] = (nmms_sequent_t){prepend2(a, phi->left, phi->right, ctx, clen), clen + 2u,
-                                  seq->con, seq->con_len};
-        return (out[0].ant && out[1].ant && out[2].ant) ? 3 : -1;
-    }
-    if (phi->kind == NMMS_IMPL) {
-        const nmms_formula_t **a_con = prepend1(a, phi->left, seq->con, seq->con_len);
-        const nmms_formula_t **b_ant = prepend1(a, phi->right, ctx, clen);
-        if (!a_con || !b_ant) {
-            return -1;
+    size_t ncap = (*cap == 0u) ? 32u : *cap;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) {
+            ncap = need;
+            break;
         }
-        out[0] = (nmms_sequent_t){ctx, clen, a_con, seq->con_len + 1u};
-        out[1] = (nmms_sequent_t){b_ant, clen + 1u, seq->con, seq->con_len};
-        out[2] = (nmms_sequent_t){b_ant, clen + 1u, a_con, seq->con_len + 1u};
-        return 3;
+        ncap *= 2u;
     }
-    return 0;
+    if (elem_size != 0u && ncap > SIZE_MAX / elem_size) {
+        return NULL;
+    }
+    void *nd = realloc(ptr, ncap * elem_size);
+    if (nd == NULL) {
+        return NULL;
+    }
+    *cap = ncap;
+    return nd;
 }
 
-static int build_premises_right(nmms_arena_t *a, const nmms_sequent_t *seq,
-                                const nmms_formula_t *phi, const nmms_formula_t *const *ctx,
-                                size_t clen, nmms_sequent_t out[3]) {
-    if (phi->kind == NMMS_NEG) {
-        out[0] = (nmms_sequent_t){prepend1(a, phi->left, seq->ant, seq->ant_len),
-                                  seq->ant_len + 1u, ctx, clen};
-        return (out[0].ant != NULL) ? 1 : -1;
-    }
-    if (phi->kind == NMMS_IMPL) {
-        out[0] = (nmms_sequent_t){prepend1(a, phi->left, seq->ant, seq->ant_len),
-                                  seq->ant_len + 1u, prepend1(a, phi->right, ctx, clen),
-                                  clen + 1u};
-        return (out[0].ant && out[0].con) ? 1 : -1;
-    }
-    if (phi->kind == NMMS_DISJ) {
-        out[0] = (nmms_sequent_t){seq->ant, seq->ant_len,
-                                  prepend2(a, phi->left, phi->right, ctx, clen), clen + 2u};
-        return (out[0].con != NULL) ? 1 : -1;
-    }
-    if (phi->kind == NMMS_CONJ) {
-        out[0] = (nmms_sequent_t){seq->ant, seq->ant_len,
-                                  prepend1(a, phi->left, ctx, clen), clen + 1u};
-        out[1] = (nmms_sequent_t){seq->ant, seq->ant_len,
-                                  prepend1(a, phi->right, ctx, clen), clen + 1u};
-        out[2] = (nmms_sequent_t){seq->ant, seq->ant_len,
-                                  prepend2(a, phi->left, phi->right, ctx, clen), clen + 2u};
-        return (out[0].con && out[1].con && out[2].con) ? 3 : -1;
-    }
-    return 0;
-}
-
-static int build_premises(nmms_arena_t *a, const nmms_sequent_t *seq,
-                          rule_spec_t spec, nmms_sequent_t out[3]) {
-    size_t clen = 0;
-    if (spec.left) {
-        const nmms_formula_t **ctx = build_ctx(a, seq->ant, seq->ant_len,
-                                               spec.phi, spec.keep, &clen);
-        if (ctx == NULL) {
-            return -1;
-        }
-        return build_premises_left(a, seq, spec.phi, ctx, clen, out);
-    }
-    const nmms_formula_t **ctx = build_ctx(a, seq->con, seq->con_len,
-                                           spec.phi, spec.keep, &clen);
-    if (ctx == NULL) {
+static int fvec_push(fvec_t *v, const nmms_formula_t *f) {
+    if (v->len == SIZE_MAX) {
         return -1;
     }
-    return build_premises_right(a, seq, spec.phi, ctx, clen, out);
+    if (v->len + 1u > v->cap) {
+        void *nd = checked_grow(v->items, &v->cap, v->len + 1u, sizeof(const nmms_formula_t *));
+        if (nd == NULL) {
+            return -1;
+        }
+        v->items = (const nmms_formula_t **)nd;
+    }
+    v->items[v->len++] = f;
+    return 0;
 }
 
-/* --------------------------------------------------------------------------
- * fastProve, findRefute + refute, and certificate check
- * -------------------------------------------------------------------------- */
+static int fvec_load_rev(fvec_t *v, const nmms_formula_t *const *src, size_t len) {
+    if (len > v->cap) {
+        void *nd = checked_grow(v->items, &v->cap, len, sizeof(const nmms_formula_t *));
+        if (nd == NULL) {
+            return -1;
+        }
+        v->items = (const nmms_formula_t **)nd;
+    }
+    for (size_t i = 0; i < len; i++) {
+        v->items[i] = src[len - 1u - i];
+    }
+    v->len = len;
+    return 0;
+}
 
-static bool pick_complex(const nmms_sequent_t *seq, bool *left_out,
-                         const nmms_formula_t **phi_out) {
-    for (size_t i = 0; i < seq->ant_len; i++) {
-        if (seq->ant[i]->kind != NMMS_ATOM) {
+static int fvec_copy(fvec_t *v, const nmms_formula_t *const *src, size_t len) {
+    if (len > v->cap) {
+        void *nd = checked_grow(v->items, &v->cap, len, sizeof(const nmms_formula_t *));
+        if (nd == NULL) {
+            return -1;
+        }
+        v->items = (const nmms_formula_t **)nd;
+    }
+    if (len > 0u) {
+        memcpy(v->items, src, len * sizeof(const nmms_formula_t *));
+    }
+    v->len = len;
+    return 0;
+}
+
+static void fvec_remove_eq(fvec_t *v, const nmms_formula_t *phi) {
+    size_t w = 0;
+    for (size_t i = 0; i < v->len; i++) {
+        if (!nmms_formula_eq(v->items[i], phi)) {
+            v->items[w++] = v->items[i];
+        }
+    }
+    v->len = w;
+}
+
+static int step_vec_push(step_vec_t *v, nmms_step_t st) {
+    if (v->len == SIZE_MAX) {
+        return -1;
+    }
+    if (v->len + 1u > v->cap) {
+        void *nd = checked_grow(v->items, &v->cap, v->len + 1u, sizeof(nmms_step_t));
+        if (nd == NULL) {
+            return -1;
+        }
+        v->items = (nmms_step_t *)nd;
+    }
+    v->items[v->len++] = st;
+    return 0;
+}
+
+static int frame_vec_push(frame_vec_t *v, const branch_frame_t *fr) {
+    if (v->len == SIZE_MAX) {
+        return -1;
+    }
+    if (v->len + 1u > v->cap) {
+        void *nd = checked_grow(v->items, &v->cap, v->len + 1u, sizeof(branch_frame_t));
+        if (nd == NULL) {
+            return -1;
+        }
+        v->items = (branch_frame_t *)nd;
+    }
+    v->items[v->len++] = *fr;
+    return 0;
+}
+
+static int rule_arity_core(bool left, nmms_formula_kind_t k) {
+    if (k == NMMS_NEG) {
+        return 1;
+    }
+    if (k == NMMS_CONJ) {
+        return left ? 1 : 3;
+    }
+    if (k == NMMS_DISJ || k == NMMS_IMPL) {
+        return left ? 3 : 1;
+    }
+    return 0;
+}
+
+static int apply_branch_add(fvec_t *ant, fvec_t *con, bool left,
+                            const nmms_formula_t *phi, uint8_t idx) {
+    if (left) {
+        if (phi->kind == NMMS_NEG) {
+            return fvec_push(con, phi->left);
+        }
+        if (phi->kind == NMMS_CONJ) {
+            return (fvec_push(ant, phi->right) == 0 && fvec_push(ant, phi->left) == 0) ? 0 : -1;
+        }
+        if (phi->kind == NMMS_DISJ) {
+            if (idx == 0u) {
+                return fvec_push(ant, phi->left);
+            }
+            if (idx == 1u) {
+                return fvec_push(ant, phi->right);
+            }
+            return (fvec_push(ant, phi->right) == 0 && fvec_push(ant, phi->left) == 0) ? 0 : -1;
+        }
+        if (idx == 0u) {
+            return fvec_push(con, phi->left);
+        }
+        if (idx == 1u) {
+            return fvec_push(ant, phi->right);
+        }
+        return (fvec_push(ant, phi->right) == 0 && fvec_push(con, phi->left) == 0) ? 0 : -1;
+    }
+    if (phi->kind == NMMS_NEG) {
+        return fvec_push(ant, phi->left);
+    }
+    if (phi->kind == NMMS_IMPL) {
+        return (fvec_push(ant, phi->left) == 0 && fvec_push(con, phi->right) == 0) ? 0 : -1;
+    }
+    if (phi->kind == NMMS_DISJ) {
+        return (fvec_push(con, phi->right) == 0 && fvec_push(con, phi->left) == 0) ? 0 : -1;
+    }
+    if (idx == 0u) {
+        return fvec_push(con, phi->left);
+    }
+    if (idx == 1u) {
+        return fvec_push(con, phi->right);
+    }
+    return (fvec_push(con, phi->right) == 0 && fvec_push(con, phi->left) == 0) ? 0 : -1;
+}
+
+static bool pick_complex_rev(const fvec_t *ant, const fvec_t *con, bool *left_out,
+                             const nmms_formula_t **phi_out) {
+    for (size_t i = ant->len; i > 0u; i--) {
+        if (ant->items[i - 1u]->kind != NMMS_ATOM) {
             *left_out = true;
-            *phi_out = seq->ant[i];
+            *phi_out = ant->items[i - 1u];
             return true;
         }
     }
-    for (size_t i = 0; i < seq->con_len; i++) {
-        if (seq->con[i]->kind != NMMS_ATOM) {
+    for (size_t i = con->len; i > 0u; i--) {
+        if (con->items[i - 1u]->kind != NMMS_ATOM) {
             *left_out = false;
-            *phi_out = seq->con[i];
+            *phi_out = con->items[i - 1u];
             return true;
         }
     }
@@ -200,127 +226,223 @@ static bool pick_complex(const nmms_sequent_t *seq, bool *left_out,
 }
 
 typedef struct {
-    nmms_step_t *items;
-    size_t len;
-    size_t cap;
-} step_trace_t;
+    nmms_arena_t *a;
+    const nmms_compiled_base_t *cb;
+    fvec_t ant;
+    fvec_t con;
+    frame_vec_t frames;
+    step_vec_t *trace;
+} prove_state_t;
 
-static bool fast_prove_rec(nmms_arena_t *a, const nmms_compiled_base_t *cb,
-                           const nmms_sequent_t *seq, step_trace_t *trace) {
-    bool left = false;
-    const nmms_formula_t *phi = NULL;
-    if (!pick_complex(seq, &left, &phi)) {
-        return nmms_axiom_check(a, cb, seq);
-    }
-    nmms_arena_mark_t mark = nmms_arena_mark(a);
-    nmms_sequent_t prems[3];
-    rule_spec_t spec = {left, false, phi};
-    int n = build_premises(a, seq, spec, prems);
-    if (n <= 0) {
-        nmms_arena_reset(a, mark);
-        return false;
-    }
-    for (int i = 0; i < n; i++) {
-        if (!fast_prove_rec(a, cb, &prems[i], trace)) {
-            if (trace != NULL && trace->len < trace->cap) {
-                trace->items[trace->len++] = (nmms_step_t){left, phi, (size_t)i};
-            }
-            nmms_arena_reset(a, mark);
-            return false;
+static int push_branch_frame(prove_state_t *st, bool left, const nmms_formula_t *phi) {
+    branch_frame_t fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.left = left;
+    fr.phi = phi;
+    fr.next_idx = 1u;
+    fr.trace_len = (st->trace != NULL) ? st->trace->len : 0u;
+    fr.arena_mark = nmms_arena_mark(st->a);
+    fr.snap_ant_len = st->ant.len;
+    fr.snap_con_len = st->con.len;
+    if (st->ant.len > 0u) {
+        fr.snap_ant = (const nmms_formula_t **)nmms_arena_calloc(
+            st->a, st->ant.len, sizeof(const nmms_formula_t *));
+        if (fr.snap_ant == NULL) {
+            nmms_arena_reset(st->a, fr.arena_mark);
+            return -1;
         }
+        memcpy(fr.snap_ant, st->ant.items, st->ant.len * sizeof(const nmms_formula_t *));
     }
-    nmms_arena_reset(a, mark);
-    return true;
+    if (st->con.len > 0u) {
+        fr.snap_con = (const nmms_formula_t **)nmms_arena_calloc(
+            st->a, st->con.len, sizeof(const nmms_formula_t *));
+        if (fr.snap_con == NULL) {
+            nmms_arena_reset(st->a, fr.arena_mark);
+            return -1;
+        }
+        memcpy(fr.snap_con, st->con.items, st->con.len * sizeof(const nmms_formula_t *));
+    }
+    if (frame_vec_push(&st->frames, &fr) != 0) {
+        st->a->oom = 1;
+        nmms_arena_reset(st->a, fr.arena_mark);
+        return -1;
+    }
+    return 0;
 }
 
-static bool refute_verify(nmms_arena_t *a, const nmms_compiled_base_t *cb,
-                          const nmms_sequent_t *seq, const step_trace_t *trace) {
-    nmms_arena_mark_t mark = nmms_arena_mark(a);
-    nmms_sequent_t cur = *seq;
+static int advance_branch(prove_state_t *st) {
+    branch_frame_t *fr = &st->frames.items[st->frames.len - 1u];
+    if (fvec_copy(&st->ant, fr->snap_ant, fr->snap_ant_len) != 0
+        || fvec_copy(&st->con, fr->snap_con, fr->snap_con_len) != 0) {
+        st->a->oom = 1;
+        return -1;
+    }
+    uint8_t idx = fr->next_idx;
+    bool left = fr->left;
+    const nmms_formula_t *phi = fr->phi;
+    if (st->trace != NULL) {
+        st->trace->len = fr->trace_len;
+        if (step_vec_push(st->trace, (nmms_step_t){left, phi, idx}) != 0) {
+            st->a->oom = 1;
+            return -1;
+        }
+    }
+    if (idx == 1u) {
+        fr->next_idx = 2u;
+    } else {
+        nmms_arena_mark_t m = fr->arena_mark;
+        st->frames.len--;
+        nmms_arena_reset(st->a, m);
+    }
+    if (apply_branch_add(&st->ant, &st->con, left, phi, idx) != 0) {
+        st->a->oom = 1;
+        return -1;
+    }
+    return 0;
+}
+
+/* Handle atomic leaf: returns 2 to continue search, or final rc (1, 0, -1). */
+static int handle_leaf(prove_state_t *st) {
+    nmms_sequent_t leaf = {st->ant.items, st->ant.len, st->con.items, st->con.len};
+    bool ok = nmms_axiom_check(st->a, st->cb, &leaf);
+    if (st->a->oom) {
+        return -1;
+    }
+    if (!ok) {
+        return 0;
+    }
+    if (st->frames.len == 0u) {
+        return 1;
+    }
+    return (advance_branch(st) == 0) ? 2 : -1;
+}
+
+/* Returns 1 if derivable, 0 if underivable (trace populated), -1 on OOM, -2 on step limit. */
+static int prove_iter(nmms_arena_t *a, const nmms_compiled_base_t *cb,
+                      const nmms_sequent_t *seq, step_vec_t *trace) {
+    nmms_arena_mark_t root_mark = nmms_arena_mark(a);
+    prove_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.a = a;
+    st.cb = cb;
+    st.trace = trace;
+    int rc = -1;
+    if (fvec_load_rev(&st.ant, seq->ant, seq->ant_len) != 0
+        || fvec_load_rev(&st.con, seq->con, seq->con_len) != 0) {
+        a->oom = 1;
+        goto done;
+    }
+    size_t steps = 0;
+    for (;;) {
+        if (++steps > NMMS_MAX_PROOF_STEPS) {
+            rc = -2;
+            break;
+        }
+        bool left = false;
+        const nmms_formula_t *phi = NULL;
+        if (!pick_complex_rev(&st.ant, &st.con, &left, &phi)) {
+            int lrc = handle_leaf(&st);
+            if (lrc == 2) {
+                continue;
+            }
+            rc = lrc;
+            break;
+        }
+        int ar = rule_arity_core(left, phi->kind);
+        fvec_remove_eq(left ? &st.ant : &st.con, phi);
+        if (ar == 3 && push_branch_frame(&st, left, phi) != 0) {
+            rc = -1;
+            break;
+        }
+        if ((trace != NULL && step_vec_push(trace, (nmms_step_t){left, phi, 0u}) != 0)
+            || apply_branch_add(&st.ant, &st.con, left, phi, 0u) != 0) {
+            a->oom = 1;
+            rc = -1;
+            break;
+        }
+    }
+done:
+    free(st.ant.items);
+    free(st.con.items);
+    free(st.frames.items);
+    nmms_arena_reset(a, root_mark);
+    return rc;
+}
+
+static bool formula_in_rev(const nmms_formula_t *phi, const fvec_t *v) {
+    for (size_t i = v->len; i > 0u; i--) {
+        if (nmms_formula_eq(phi, v->items[i - 1u])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int refute_verify(nmms_arena_t *a, const nmms_compiled_base_t *cb,
+                         const nmms_sequent_t *seq, const step_vec_t *trace) {
+    fvec_t ant = {NULL, 0u, 0u};
+    fvec_t con = {NULL, 0u, 0u};
+    int rc = 0;
+    if (fvec_load_rev(&ant, seq->ant, seq->ant_len) != 0
+        || fvec_load_rev(&con, seq->con, seq->con_len) != 0) {
+        a->oom = 1;
+        rc = -1;
+        goto done;
+    }
     for (size_t i = 0; i < trace->len; i++) {
         const nmms_step_t *s = &trace->items[i];
-        const nmms_formula_t *const *side = s->left ? cur.ant : cur.con;
-        size_t slen = s->left ? cur.ant_len : cur.con_len;
-        if (!nmms_formula_in(s->phi, side, slen) || s->phi->kind == NMMS_ATOM) {
-            nmms_arena_reset(a, mark);
-            return false;
+        fvec_t *side = s->left ? &ant : &con;
+        int ar = rule_arity_core(s->left, s->phi->kind);
+        if (ar <= 0 || s->idx >= (size_t)ar || !formula_in_rev(s->phi, side)) {
+            rc = 0;
+            goto done;
         }
-        nmms_sequent_t prems[3];
-        rule_spec_t spec = {s->left, false, s->phi};
-        int n = build_premises(a, &cur, spec, prems);
-        if (n <= 0 || s->idx >= (size_t)n) {
-            nmms_arena_reset(a, mark);
-            return false;
+        fvec_remove_eq(side, s->phi);
+        if (apply_branch_add(&ant, &con, s->left, s->phi, (uint8_t)s->idx) != 0) {
+            a->oom = 1;
+            rc = -1;
+            goto done;
         }
-        cur = prems[s->idx];
     }
-    bool ok = nmms_all_atomic(cur.ant, cur.ant_len) && nmms_all_atomic(cur.con, cur.con_len)
-              && !nmms_axiom_check(a, cb, &cur);
-    nmms_arena_reset(a, mark);
-    return ok;
+    nmms_sequent_t leaf = {ant.items, ant.len, con.items, con.len};
+    bool ok = nmms_all_atomic(leaf.ant, leaf.ant_len)
+              && nmms_all_atomic(leaf.con, leaf.con_len)
+              && !nmms_axiom_check(a, cb, &leaf);
+    rc = a->oom ? -1 : (ok ? 1 : 0);
+done:
+    free(ant.items);
+    free(con.items);
+    return rc;
 }
 
-bool nmms_fast_prove(nmms_arena_t *a, const nmms_compiled_base_t *cb, const nmms_sequent_t *seq) {
-    return fast_prove_rec(a, cb, seq, NULL);
+int nmms_fast_prove(nmms_arena_t *a, const nmms_compiled_base_t *cb, const nmms_sequent_t *seq) {
+    return prove_iter(a, cb, seq, NULL);
 }
 
 int nmms_prove_and_refute(nmms_arena_t *a, const nmms_compiled_base_t *cb,
                           const nmms_sequent_t *seq, nmms_eval_out_t *out) {
-    size_t cap = seq_measure(seq);
-    step_trace_t trace = {NULL, 0u, cap};
-    if (cap > 0u) {
-        trace.items = (nmms_step_t *)nmms_arena_alloc(a, cap * sizeof(nmms_step_t));
-        if (trace.items == NULL) {
-            return -1;
-        }
+    step_vec_t trace = {NULL, 0u, 0u};
+    int prc = prove_iter(a, cb, seq, &trace);
+    if (prc < 0) {
+        free(trace.items);
+        return prc;
     }
-    bool derivable = fast_prove_rec(a, cb, seq, &trace);
-    if (a->oom) {
-        return -1;
-    }
-    out->derivable = derivable;
-    if (derivable) {
+    out->derivable = (prc == 1);
+    if (out->derivable) {
+        free(trace.items);
         out->refute_ok = false;
         out->refute_len = 0u;
         return 0;
     }
-    for (size_t i = 0; i < trace.len / 2u; i++) {
-        nmms_step_t tmp = trace.items[i];
-        trace.items[i] = trace.items[trace.len - 1u - i];
-        trace.items[trace.len - 1u - i] = tmp;
+    int rrc = refute_verify(a, cb, seq, &trace);
+    size_t rlen = trace.len;
+    free(trace.items);
+    if (rrc < 0) {
+        return -1;
     }
-    out->refute_ok = refute_verify(a, cb, seq, &trace);
-    out->refute_len = trace.len;
-    return a->oom ? -1 : 0;
-}
-
-bool nmms_check_cert(nmms_arena_t *a, const nmms_compiled_base_t *cb,
-                     const nmms_cert_t *cert, const nmms_sequent_t *seq) {
-    if (cert->is_ax) {
-        return nmms_axiom_check(a, cb, seq);
-    }
-    const nmms_formula_t *const *side = cert->left ? seq->ant : seq->con;
-    size_t slen = cert->left ? seq->ant_len : seq->con_len;
-    if (!nmms_formula_in(cert->principal, side, slen) || cert->principal->kind == NMMS_ATOM) {
-        return false;
-    }
-    nmms_arena_mark_t mark = nmms_arena_mark(a);
-    nmms_sequent_t prems[3];
-    rule_spec_t spec = {cert->left, cert->keep, cert->principal};
-    int n = build_premises(a, seq, spec, prems);
-    if (n <= 0) {
-        nmms_arena_reset(a, mark);
-        return false;
-    }
-    bool ok = true;
-    for (int i = 0; i < n; i++) {
-        if (!nmms_check_cert(a, cb, cert->c[i], &prems[i])) {
-            ok = false;
-            break;
-        }
-    }
-    nmms_arena_reset(a, mark);
-    return ok;
+    out->refute_ok = (rrc == 1);
+    out->refute_len = rlen;
+    return 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -334,7 +456,7 @@ static int derivable_at_cut(nmms_arena_t *a, const nmms_base_t *base,
     nmms_entry_t *cut_e = NULL;
     size_t cut_len = 0;
     if (base->len > 0u) {
-        cut_e = (nmms_entry_t *)nmms_arena_alloc(a, base->len * sizeof(nmms_entry_t));
+        cut_e = (nmms_entry_t *)nmms_arena_calloc(a, base->len, sizeof(nmms_entry_t));
         if (cut_e == NULL) {
             return -1;
         }
@@ -350,10 +472,9 @@ static int derivable_at_cut(nmms_arena_t *a, const nmms_base_t *base,
         nmms_arena_reset(a, mark);
         return -1;
     }
-    bool ok = nmms_fast_prove(a, &cb, seq);
-    int rc = a->oom ? -1 : (ok ? 1 : 0);
+    int rc = nmms_fast_prove(a, &cb, seq);
     nmms_arena_reset(a, mark);
-    return rc;
+    return a->oom ? -1 : rc;
 }
 
 int nmms_compute_degree(nmms_arena_t *a, const nmms_base_t *base, const nmms_q01_t *weights,
@@ -372,7 +493,7 @@ int nmms_compute_degree(nmms_arena_t *a, const nmms_base_t *base, const nmms_q01
         }
         int rc = derivable_at_cut(a, base, weights, cand, seq);
         if (rc < 0) {
-            return -1;
+            return rc;
         }
         if (rc == 1) {
             best = *cand;
@@ -381,109 +502,4 @@ int nmms_compute_degree(nmms_arena_t *a, const nmms_base_t *base, const nmms_q01
     }
     *out_deg = has_best ? best : zero;
     return 1;
-}
-
-/* --------------------------------------------------------------------------
- * Closure derivation & refutation checking (LeanNmms/Derivation.lean)
- * -------------------------------------------------------------------------- */
-
-static int run_deriv_steps(nmms_arena_t *a, const nmms_closure_req_t *req,
-                           const nmms_formula_t ***avail_out, size_t *avail_len_out,
-                           char *reason_out) {
-    nmms_compiled_base_t cb;
-    if (nmms_compile_base(a, req->base, &cb) != 0) {
-        snprintf(reason_out, NMMS_ERR_CAP, "out of memory");
-        return -1;
-    }
-    size_t cap = req->init_len + req->step_len;
-    const nmms_formula_t **avail = (const nmms_formula_t **)nmms_arena_alloc(
-        a, (cap > 0u ? cap : 1u) * sizeof(const nmms_formula_t *));
-    if (avail == NULL) {
-        snprintf(reason_out, NMMS_ERR_CAP, "out of memory");
-        return -1;
-    }
-    for (size_t i = 0; i < req->init_len; i++) {
-        avail[i] = req->initial[i];
-    }
-    size_t avail_len = req->init_len;
-    for (size_t k = 0; k < req->step_len; k++) {
-        const nmms_deriv_step_t *st = &req->steps[k];
-        for (size_t j = 0; j < st->prem_len; j++) {
-            if (!nmms_formula_in(st->premises[j], avail, avail_len)) {
-                snprintf(reason_out, NMMS_ERR_CAP,
-                         "step %zu: premise is neither an initial premise nor concluded "
-                         "by an earlier step", k);
-                return -1;
-            }
-        }
-        const nmms_formula_t *con_one[1] = {st->conclusion};
-        nmms_sequent_t step_seq = {st->premises, st->prem_len, con_one, 1u};
-        if (!nmms_check_cert(a, &cb, st->cert, &step_seq)) {
-            snprintf(reason_out, NMMS_ERR_CAP,
-                     "step %zu: its local proof does not check "
-                     "(premises => conclusion is not shown derivable)", k);
-            return -1;
-        }
-        avail[avail_len++] = st->conclusion;
-    }
-    *avail_out = avail;
-    *avail_len_out = avail_len;
-    return 0;
-}
-
-bool nmms_check_derivation(nmms_arena_t *a, const nmms_closure_req_t *req, char *reason_out) {
-    const nmms_formula_t **avail = NULL;
-    size_t avail_len = 0;
-    if (run_deriv_steps(a, req, &avail, &avail_len, reason_out) != 0) {
-        return false;
-    }
-    if (nmms_formula_in(req->claim, avail, avail_len)) {
-        return true;
-    }
-    snprintf(reason_out, NMMS_ERR_CAP, "the steps check but never conclude the claim");
-    return false;
-}
-
-bool nmms_check_closure_refutation(nmms_arena_t *a, const nmms_closure_req_t *req,
-                                   char *reason_out) {
-    if (req->claim->kind != NMMS_ATOM) {
-        snprintf(reason_out, NMMS_ERR_CAP, "closure refutations need an atomic claim");
-        return false;
-    }
-    if (!nmms_all_atomic(req->initial, req->init_len)) {
-        snprintf(reason_out, NMMS_ERR_CAP,
-                 "closure refutations need atomic initial premises");
-        return false;
-    }
-    for (size_t i = 0; i < req->init_len; i++) {
-        if (!nmms_str_in(req->initial[i]->atom, req->closure, req->cl_len)) {
-            snprintf(reason_out, NMMS_ERR_CAP,
-                     "the listed closure leaves out an initial premise");
-            return false;
-        }
-    }
-    if (nmms_str_in(req->claim->atom, req->closure, req->cl_len)) {
-        snprintf(reason_out, NMMS_ERR_CAP, "the listed closure contains the claim");
-        return false;
-    }
-    for (size_t i = 0; i < req->base->len; i++) {
-        if (nmms_entry_fires_on(&req->base->entries[i], req->closure, req->cl_len)) {
-            snprintf(reason_out, NMMS_ERR_CAP,
-                     "not saturated: a base entry licenses a conclusion outside the listed closure");
-            return false;
-        }
-    }
-    const nmms_formula_t **avail = NULL;
-    size_t avail_len = 0;
-    if (run_deriv_steps(a, req, &avail, &avail_len, reason_out) != 0) {
-        return false;
-    }
-    for (size_t i = 0; i < req->cl_len; i++) {
-        nmms_formula_t atom_f = {NMMS_ATOM, req->closure[i], NULL, NULL};
-        if (!nmms_formula_in(&atom_f, avail, avail_len)) {
-            snprintf(reason_out, NMMS_ERR_CAP, "the steps never reach a listed atom");
-            return false;
-        }
-    }
-    return true;
 }

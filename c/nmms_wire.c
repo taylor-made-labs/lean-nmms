@@ -145,7 +145,7 @@ static int parse_deriv_steps(nmms_arena_t *a, const nmms_json_t *arr,
     }
     nmms_deriv_step_t *steps = NULL;
     if (arr->len > 0u) {
-        steps = (nmms_deriv_step_t *)nmms_arena_alloc(a, arr->len * sizeof(nmms_deriv_step_t));
+        steps = (nmms_deriv_step_t *)nmms_arena_calloc(a, arr->len, sizeof(nmms_deriv_step_t));
         if (steps == NULL) {
             snprintf(err, NMMS_ERR_CAP, "out of memory");
             return -1;
@@ -166,8 +166,8 @@ static int parse_deriv_steps(nmms_arena_t *a, const nmms_json_t *arr,
         }
         const nmms_formula_t **prems = NULL;
         if (pj->len > 0u) {
-            prems = (const nmms_formula_t **)nmms_arena_alloc(
-                a, pj->len * sizeof(const nmms_formula_t *));
+            prems = (const nmms_formula_t **)nmms_arena_calloc(
+                a, pj->len, sizeof(const nmms_formula_t *));
             if (prems == NULL) {
                 snprintf(err, NMMS_ERR_CAP, "out of memory");
                 return -1;
@@ -250,8 +250,8 @@ static int parse_closure_formulas(nmms_arena_t *a, const nmms_json_t *arr,
     }
     const nmms_formula_t **fs = NULL;
     if (arr->len > 0u) {
-        fs = (const nmms_formula_t **)nmms_arena_alloc(
-            a, arr->len * sizeof(const nmms_formula_t *));
+        fs = (const nmms_formula_t **)nmms_arena_calloc(
+            a, arr->len, sizeof(const nmms_formula_t *));
         if (fs == NULL) {
             snprintf(err, NMMS_ERR_CAP, "out of memory");
             return -1;
@@ -265,6 +265,121 @@ static int parse_closure_formulas(nmms_arena_t *a, const nmms_json_t *arr,
     *out = fs;
     *out_len = arr->len;
     return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Closure derivation & refutation checking (LeanNmms/Derivation.lean)
+ * -------------------------------------------------------------------------- */
+
+static int run_deriv_steps(nmms_arena_t *a, const nmms_closure_req_t *req,
+                           const nmms_formula_t ***avail_out, size_t *avail_len_out,
+                           char *reason_out) {
+    nmms_compiled_base_t cb;
+    if (nmms_compile_base(a, req->base, &cb) != 0) {
+        a->oom = 1;
+        return -1;
+    }
+    if (req->init_len > SIZE_MAX - req->step_len) {
+        a->oom = 1;
+        return -1;
+    }
+    size_t cap = req->init_len + req->step_len;
+    const nmms_formula_t **avail = (const nmms_formula_t **)nmms_arena_calloc(
+        a, (cap > 0u ? cap : 1u), sizeof(const nmms_formula_t *));
+    if (avail == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < req->init_len; i++) {
+        avail[i] = req->initial[i];
+    }
+    size_t avail_len = req->init_len;
+    for (size_t k = 0; k < req->step_len; k++) {
+        const nmms_deriv_step_t *st = &req->steps[k];
+        for (size_t j = 0; j < st->prem_len; j++) {
+            if (!nmms_formula_in(st->premises[j], avail, avail_len)) {
+                snprintf(reason_out, NMMS_ERR_CAP,
+                         "step %zu: premise is neither an initial premise nor concluded "
+                         "by an earlier step", k);
+                return 0;
+            }
+        }
+        const nmms_formula_t *con_one[1] = {st->conclusion};
+        nmms_sequent_t step_seq = {st->premises, st->prem_len, con_one, 1u};
+        int crc = nmms_check_cert(a, &cb, st->cert, &step_seq);
+        if (crc < 0 || a->oom) {
+            a->oom = 1;
+            return -1;
+        }
+        if (crc == 0) {
+            snprintf(reason_out, NMMS_ERR_CAP,
+                     "step %zu: its local proof does not check "
+                     "(premises => conclusion is not shown derivable)", k);
+            return 0;
+        }
+        avail[avail_len++] = st->conclusion;
+    }
+    *avail_out = avail;
+    *avail_len_out = avail_len;
+    return 1;
+}
+
+int nmms_check_derivation(nmms_arena_t *a, const nmms_closure_req_t *req, char *reason_out) {
+    const nmms_formula_t **avail = NULL;
+    size_t avail_len = 0;
+    int rc = run_deriv_steps(a, req, &avail, &avail_len, reason_out);
+    if (rc <= 0) {
+        return rc;
+    }
+    if (nmms_formula_in(req->claim, avail, avail_len)) {
+        return 1;
+    }
+    snprintf(reason_out, NMMS_ERR_CAP, "the steps check but never conclude the claim");
+    return 0;
+}
+
+int nmms_check_closure_refutation(nmms_arena_t *a, const nmms_closure_req_t *req,
+                                  char *reason_out) {
+    if (req->claim->kind != NMMS_ATOM) {
+        snprintf(reason_out, NMMS_ERR_CAP, "closure refutations need an atomic claim");
+        return 0;
+    }
+    if (!nmms_all_atomic(req->initial, req->init_len)) {
+        snprintf(reason_out, NMMS_ERR_CAP,
+                 "closure refutations need atomic initial premises");
+        return 0;
+    }
+    for (size_t i = 0; i < req->init_len; i++) {
+        if (!nmms_str_in(req->initial[i]->atom, req->closure, req->cl_len)) {
+            snprintf(reason_out, NMMS_ERR_CAP,
+                     "the listed closure leaves out an initial premise");
+            return 0;
+        }
+    }
+    if (nmms_str_in(req->claim->atom, req->closure, req->cl_len)) {
+        snprintf(reason_out, NMMS_ERR_CAP, "the listed closure contains the claim");
+        return 0;
+    }
+    for (size_t i = 0; i < req->base->len; i++) {
+        if (nmms_entry_fires_on(&req->base->entries[i], req->closure, req->cl_len)) {
+            snprintf(reason_out, NMMS_ERR_CAP,
+                     "not saturated: a base entry licenses a conclusion outside the listed closure");
+            return 0;
+        }
+    }
+    const nmms_formula_t **avail = NULL;
+    size_t avail_len = 0;
+    int rc = run_deriv_steps(a, req, &avail, &avail_len, reason_out);
+    if (rc <= 0) {
+        return rc;
+    }
+    for (size_t i = 0; i < req->cl_len; i++) {
+        nmms_formula_t atom_f = {NMMS_ATOM, req->closure[i], NULL, NULL};
+        if (!nmms_formula_in(&atom_f, avail, avail_len)) {
+            snprintf(reason_out, NMMS_ERR_CAP, "the steps never reach a listed atom");
+            return 0;
+        }
+    }
+    return 1;
 }
 
 typedef struct {
@@ -281,7 +396,13 @@ static int dispatch_closure_kind(nmms_arena_t *a, const closure_io_t *io,
     char reason[NMMS_ERR_CAP];
     reason[0] = '\0';
     if (kj->sval.len == 10u && memcmp(kj->sval.data, "derivation", 10u) == 0) {
-        bool ok = nmms_check_derivation(a, req, reason);
+        int rc = nmms_check_derivation(a, req, reason);
+        if (rc < 0 || a->oom) {
+            snprintf(err, NMMS_ERR_CAP, "out of memory");
+            return -1;
+        }
+        nmms_utf8_trunc(reason);
+        bool ok = (rc == 1);
         write_closure_reply(io->out, io->id, io->given, ok, ok ? 1 : -1, ok ? NULL : reason);
         return 0;
     }
@@ -295,7 +416,13 @@ static int dispatch_closure_kind(nmms_arena_t *a, const closure_io_t *io,
         }
         req->closure = cl;
         req->cl_len = cl_len;
-        bool ok = nmms_check_closure_refutation(a, req, reason);
+        int rc = nmms_check_closure_refutation(a, req, reason);
+        if (rc < 0 || a->oom) {
+            snprintf(err, NMMS_ERR_CAP, "out of memory");
+            return -1;
+        }
+        nmms_utf8_trunc(reason);
+        bool ok = (rc == 1);
         write_closure_reply(io->out, io->id, io->given, ok, ok ? 0 : -1, ok ? NULL : reason);
         return 0;
     }
