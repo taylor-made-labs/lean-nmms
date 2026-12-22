@@ -249,9 +249,12 @@ static int eval_sequent_query(nmms_arena_t *a, const nmms_json_t *root, const nm
     nmms_base_t active;
     nmms_compiled_base_t cb;
     nmms_eval_out_t ev;
-    if (select_active_base(a, &pb, &wopts, &active, err) != 0
-        || nmms_compile_base(a, &active, &cb) != 0) {
+    if (select_active_base(a, &pb, &wopts, &active, err) != 0) {
         return set_search_err(NMMS_ERR_OOM, err);
+    }
+    int brc = nmms_compile_base(a, &active, &cb);
+    if (brc != 0) {
+        return set_search_err(brc, err);
     }
     int prc = nmms_prove_and_refute(a, &cb, &seq, &ev);
     if (prc != 0) {
@@ -409,9 +412,10 @@ int nmms_decide(const nmms_base_t *base, const nmms_sequent_t *seq, nmms_eval_ou
     nmms_arena_t arena;
     nmms_arena_init(&arena);
     nmms_compiled_base_t cb;
-    int rc = (nmms_compile_base(&arena, base, &cb) == 0)
-        ? nmms_prove_and_refute(&arena, &cb, seq, out)
-        : NMMS_ERR_OOM;
+    int rc = nmms_compile_base(&arena, base, &cb);
+    if (rc == 0) {
+        rc = nmms_prove_and_refute(&arena, &cb, seq, out);
+    }
     nmms_arena_destroy(&arena);
     return rc;
 }

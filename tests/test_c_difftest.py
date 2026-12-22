@@ -495,6 +495,18 @@ class TestCNmmsDifferential(unittest.TestCase):
         self.assertIs(nmms_c.eval_json(ok_obj, lib=self.lib)["derivable"], False)
         self.assertIn("repeats a key", nmms_c.eval_json(dup_obj, lib=self.lib)["error"])
 
+    def test_hardening_fast_pairs_and_cut_compile_budget(self) -> None:
+        for qid, payload in [
+            ("fast-pairs-limit", gen.make_fast_pairs_budget_query()),
+            ("cut-compile-limit", gen.make_cut_compile_budget_query()),
+        ]:
+            t0 = time.perf_counter()
+            out = nmms_c.eval_json(payload, lib=self.lib)
+            ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(out.get("id"), qid)
+            self.assertIn("limit", out.get("error", ""))
+            self.assertLess(ms, 500.0, f"{qid} took {ms:.1f}ms")
+
     def test_5000_randomized_differential_queries(self) -> None:
         rng = random.Random(20261222)
         queries = (

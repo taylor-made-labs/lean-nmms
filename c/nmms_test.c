@@ -361,6 +361,44 @@ static void test_hardening_internals(void) {
     free(big);
 }
 
+static void test_budget_and_json_oom(void) {
+    /* Fast-path guard pairs & compile_base charge work budget; cert returns NMMS_ERR_LIMIT. */
+    nmms_str_t z_s[1] = {{"z", 1u}};
+    nmms_excl_pair_t zpair = {z_s, 1u, z_s, 1u};
+    nmms_excl_pair_t zpairs[10];
+    for (size_t i = 0; i < 10u; i++) {
+        zpairs[i] = zpair;
+    }
+    nmms_entry_t ge = {NULL, 0u, NULL, 0u, NMMS_ROB_GUARDED, {NULL, 0u, NULL, 0u, zpairs, 10u}};
+    nmms_base_t gb = {&ge, 1u};
+    nmms_compiled_base_t cb;
+    nmms_arena_t a;
+    nmms_arena_init(&a);
+    a.work_rem = 2u;
+    CHECK(nmms_compile_base(&a, &gb, &cb) == NMMS_ERR_LIMIT && a.limit_hit == 1);
+    nmms_arena_destroy(&a);
+
+    nmms_arena_init(&a);
+    CHECK(nmms_compile_base(&a, &gb, &cb) == 0 && cb.use_mask);
+    a.work_rem = 5u;
+    nmms_sequent_t empty_s = {NULL, 0u, NULL, 0u};
+    nmms_cert_t ax_cert = {true, false, false, NULL, {NULL, NULL, NULL}};
+    CHECK(nmms_check_cert(&a, &cb, &ax_cert, &empty_s) == NMMS_ERR_LIMIT && a.limit_hit == 1);
+    nmms_arena_destroy(&a);
+
+    /* JSON duplicate-key check OOM must report "out of memory", not duplicate key. */
+    nmms_arena_init(&a);
+    const char *obj20 =
+        "{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1,\"j\":1,"
+        "\"k\":1,\"l\":1,\"m\":1,\"n\":1,\"o\":1,\"p\":1,\"q\":1,\"r\":1}";
+    a.total_bytes = NMMS_MAX_ARENA_BYTES - 1024u;
+    nmms_json_t *root = NULL;
+    char err[NMMS_ERR_CAP];
+    int jrc = nmms_json_parse(&a, obj20, strlen(obj20), &root, err);
+    CHECK(jrc != 0 && strstr(err, "out of memory") != NULL);
+    nmms_arena_destroy(&a);
+}
+
 int main(void) {
     test_json_abi();
     test_structured_api();
@@ -369,6 +407,7 @@ int main(void) {
     test_flat_2000_negations_and_limits();
     test_arena_cap_and_degree_limit();
     test_hardening_internals();
+    test_budget_and_json_oom();
     printf("nmms_test: all checks passed (version %s)\n", nmms_version());
     return 0;
 }

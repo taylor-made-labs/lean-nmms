@@ -144,15 +144,6 @@ bool nmms_formula_eq(const nmms_formula_t *a, const nmms_formula_t *b) {
     return nmms_formula_eq(a->left, b->left) && nmms_formula_eq(a->right, b->right);
 }
 
-bool nmms_formula_in(const nmms_formula_t *phi, const nmms_formula_t *const *list, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (nmms_formula_eq(phi, list[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool nmms_formula_in_b(nmms_arena_t *a, const nmms_formula_t *phi,
                        const nmms_formula_t *const *list, size_t len) {
     if (!nmms_arena_charge(a, 1u)) {
@@ -241,26 +232,40 @@ bool nmms_entry_fires_on_b(nmms_arena_t *a, const nmms_entry_t *e,
     return true;
 }
 
-static int intern_atom(nmms_str_t *pool, size_t *count, nmms_str_t atom) {
-    for (size_t i = 0; i < *count; i++) {
-        if (nmms_str_eq(pool[i], atom)) {
+typedef struct {
+    nmms_arena_t *a;
+    nmms_str_t *atoms;
+    size_t count;
+} atom_pool_t;
+
+static int intern_atom(atom_pool_t *p, nmms_str_t atom) {
+    for (size_t i = 0; i < p->count; i++) {
+        if (!nmms_arena_charge(p->a, 1u)) {
+            return NMMS_ERR_LIMIT;
+        }
+        if (nmms_str_eq(p->atoms[i], atom)) {
             return (int)i;
         }
     }
-    if (*count >= 63u) {
+    if (!nmms_arena_charge(p->a, 1u)) {
+        return NMMS_ERR_LIMIT;
+    }
+    if (p->count >= 63u) {
         return -1;
     }
-    pool[*count] = atom;
-    return (int)((*count)++);
+    p->atoms[p->count] = atom;
+    return (int)(p->count++);
 }
 
-static int intern_list_mask(nmms_str_t *pool, size_t *count, const nmms_str_t *xs,
-                            size_t len, uint64_t *mask_out) {
+static int intern_list_mask(atom_pool_t *p, const nmms_str_t *xs, size_t len, uint64_t *mask_out) {
+    if (!nmms_arena_charge(p->a, 1u)) {
+        return NMMS_ERR_LIMIT;
+    }
     uint64_t m = 0;
     for (size_t i = 0; i < len; i++) {
-        int id = intern_atom(pool, count, xs[i]);
+        int id = intern_atom(p, xs[i]);
         if (id < 0) {
-            return -1;
+            return id;
         }
         m |= (1ULL << (unsigned)id);
     }
@@ -268,36 +273,44 @@ static int intern_list_mask(nmms_str_t *pool, size_t *count, const nmms_str_t *x
     return 0;
 }
 
-static int compile_one_entry(nmms_arena_t *a, nmms_str_t *pool, size_t *count,
-                             const nmms_entry_t *e, nmms_fast_entry_t *fe) {
+static int compile_one_entry(atom_pool_t *p, const nmms_entry_t *e, nmms_fast_entry_t *fe) {
     memset(fe, 0, sizeof(*fe));
     fe->rob_kind = e->rob_kind;
-    if (intern_list_mask(pool, count, e->ant, e->ant_len, &fe->ant_mask) != 0
-        || intern_list_mask(pool, count, e->con, e->con_len, &fe->con_mask) != 0) {
-        return -1;
+    int rc = intern_list_mask(p, e->ant, e->ant_len, &fe->ant_mask);
+    if (rc != 0) {
+        return rc;
     }
-    if (e->rob_kind != NMMS_ROB_GUARDED) {
-        return 0;
+    rc = intern_list_mask(p, e->con, e->con_len, &fe->con_mask);
+    if (rc != 0 || e->rob_kind != NMMS_ROB_GUARDED) {
+        return rc;
     }
-    if (intern_list_mask(pool, count, e->guard.left, e->guard.left_len, &fe->left_mask) != 0
-        || intern_list_mask(pool, count, e->guard.right, e->guard.right_len, &fe->right_mask) != 0) {
-        return -1;
+    rc = intern_list_mask(p, e->guard.left, e->guard.left_len, &fe->left_mask);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = intern_list_mask(p, e->guard.right, e->guard.right_len, &fe->right_mask);
+    if (rc != 0) {
+        return rc;
     }
     fe->pairs_len = e->guard.pairs_len;
     if (fe->pairs_len == 0u) {
         return 0;
     }
-    fe->pair_ant = (uint64_t *)nmms_arena_calloc(a, fe->pairs_len, sizeof(uint64_t));
-    fe->pair_con = (uint64_t *)nmms_arena_calloc(a, fe->pairs_len, sizeof(uint64_t));
+    fe->pair_ant = (uint64_t *)nmms_arena_calloc(p->a, fe->pairs_len, sizeof(uint64_t));
+    fe->pair_con = (uint64_t *)nmms_arena_calloc(p->a, fe->pairs_len, sizeof(uint64_t));
     if (fe->pair_ant == NULL || fe->pair_con == NULL) {
-        return -2;
+        return NMMS_ERR_OOM;
     }
     for (size_t j = 0; j < fe->pairs_len; j++) {
-        if (intern_list_mask(pool, count, e->guard.pairs[j].ant, e->guard.pairs[j].ant_len,
-                             &fe->pair_ant[j]) != 0
-            || intern_list_mask(pool, count, e->guard.pairs[j].con, e->guard.pairs[j].con_len,
-                                &fe->pair_con[j]) != 0) {
-            return -1;
+        rc = intern_list_mask(p, e->guard.pairs[j].ant, e->guard.pairs[j].ant_len,
+                              &fe->pair_ant[j]);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = intern_list_mask(p, e->guard.pairs[j].con, e->guard.pairs[j].con_len,
+                              &fe->pair_con[j]);
+        if (rc != 0) {
+            return rc;
         }
     }
     return 0;
@@ -314,22 +327,22 @@ int nmms_compile_base(nmms_arena_t *a, const nmms_base_t *base, nmms_compiled_ba
     nmms_fast_entry_t *fast = (nmms_fast_entry_t *)nmms_arena_calloc(
         a, base->len, sizeof(nmms_fast_entry_t));
     if (pool == NULL || fast == NULL) {
-        return -1;
+        return NMMS_ERR_OOM;
     }
-    size_t count = 0;
+    atom_pool_t ap = {a, pool, 0u};
     for (size_t i = 0; i < base->len; i++) {
-        int rc = compile_one_entry(a, pool, &count, &base->entries[i], &fast[i]);
-        if (rc == -2) {
-            return -1;
+        int rc = compile_one_entry(&ap, &base->entries[i], &fast[i]);
+        if (rc == NMMS_ERR_OOM || rc == NMMS_ERR_LIMIT) {
+            return rc;
         }
-        if (rc == -1) {
+        if (rc != 0) {
             out->use_mask = false;
             return 0;
         }
     }
     out->use_mask = true;
     out->atoms = pool;
-    out->atom_count = count;
+    out->atom_count = ap.count;
     out->fast = fast;
     return 0;
 }
@@ -354,7 +367,8 @@ static uint64_t side_atom_mask(const nmms_compiled_base_t *cb,
     return m;
 }
 
-static bool fast_entry_matches(const nmms_fast_entry_t *fe, uint64_t ga, uint64_t da) {
+static bool fast_entry_matches(nmms_arena_t *a, const nmms_fast_entry_t *fe,
+                               uint64_t ga, uint64_t da) {
     if (fe->rob_kind == NMMS_ROB_EXACT) {
         return fe->ant_mask == ga && fe->con_mask == da;
     }
@@ -365,6 +379,9 @@ static bool fast_entry_matches(const nmms_fast_entry_t *fe, uint64_t ga, uint64_
         return true;
     }
     if ((fe->left_mask & ga) != 0ULL || (fe->right_mask & da) != 0ULL) {
+        return false;
+    }
+    if (fe->pairs_len > 0u && !nmms_arena_charge(a, (uint64_t)fe->pairs_len)) {
         return false;
     }
     for (size_t i = 0; i < fe->pairs_len; i++) {
@@ -397,8 +414,11 @@ bool nmms_axiom_check(nmms_arena_t *a, const nmms_compiled_base_t *cb,
         uint64_t ga = side_atom_mask(cb, seq->ant, seq->ant_len);
         uint64_t da = side_atom_mask(cb, seq->con, seq->con_len);
         for (size_t i = 0; i < cb->raw->len; i++) {
-            if (fast_entry_matches(&cb->fast[i], ga, da)) {
+            if (fast_entry_matches(a, &cb->fast[i], ga, da)) {
                 return true;
+            }
+            if (a->limit_hit) {
+                return false;
             }
         }
         return false;

@@ -275,9 +275,9 @@ static int run_deriv_steps(nmms_arena_t *a, const nmms_closure_req_t *req,
                            const nmms_formula_t ***avail_out, size_t *avail_len_out,
                            char *reason_out) {
     nmms_compiled_base_t cb;
-    if (nmms_compile_base(a, req->base, &cb) != 0) {
-        a->oom = 1;
-        return NMMS_ERR_OOM;
+    int brc = nmms_compile_base(a, req->base, &cb);
+    if (brc != 0) {
+        return brc;
     }
     if (req->init_len > SIZE_MAX - req->step_len) {
         a->oom = 1;

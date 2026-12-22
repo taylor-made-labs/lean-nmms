@@ -510,9 +510,10 @@ static int derivable_at_cut(nmms_arena_t *a, const nmms_base_t *base,
     }
     nmms_base_t cut_base = {cut_e, cut_len};
     nmms_compiled_base_t cb;
-    if (nmms_compile_base(a, &cut_base, &cb) != 0) {
+    int crc = nmms_compile_base(a, &cut_base, &cb);
+    if (crc != 0) {
         nmms_arena_reset(a, mark);
-        return NMMS_ERR_OOM;
+        return crc;
     }
     int rc = nmms_fast_prove(a, &cb, seq);
     nmms_arena_reset(a, mark);

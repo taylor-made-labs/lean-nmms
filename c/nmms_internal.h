@@ -175,7 +175,6 @@ bool nmms_str_subset(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size
 bool nmms_str_set_eq(const nmms_str_t *x, size_t xlen, const nmms_str_t *y, size_t ylen);
 uint64_t nmms_str_set_hash(nmms_arena_t *a, const nmms_str_t *xs, size_t len);
 bool nmms_formula_eq(const nmms_formula_t *a, const nmms_formula_t *b);
-bool nmms_formula_in(const nmms_formula_t *phi, const nmms_formula_t *const *list, size_t len);
 bool nmms_formula_in_b(nmms_arena_t *a, const nmms_formula_t *phi,
                        const nmms_formula_t *const *list, size_t len);
 bool nmms_all_atomic(const nmms_formula_t *const *fs, size_t len);

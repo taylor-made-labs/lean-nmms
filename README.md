@@ -327,7 +327,8 @@ C99 runtime enforces hard per-request bounds:
 
 - **4 MiB line limit** (`NMMS_MAX_LINE_BYTES`), matching `nmms-lean`'s default
   `--max-line-bytes`.
-- **64 MiB per-request arena memory cap** (`NMMS_MAX_ARENA_BYTES`), preventing
+- **64 MiB per-request arena cap** (`NMMS_MAX_ARENA_BYTES`), plus small linear
+  working vectors bounded by the line and work limits, preventing
   branching-frame explosion from triggering the OS OOM killer.
 - **Unified per-request work and proof-step budget**
   (`NMMS_MAX_WORK_UNITS = 20,000,000`, `NMMS_MAX_PROOF_STEPS = 2,000,000`)

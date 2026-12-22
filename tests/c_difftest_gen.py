@@ -287,3 +287,50 @@ def make_closure_work_limit_query() -> bytes:
             "certificate": {"kind": "closure-refutation", "steps": [], "closure": closure},
         }
     )
+
+
+def make_fast_pairs_budget_query() -> bytes:
+    pairs = [{"antecedent": ["z"], "consequent": ["z"]} for _ in range(2000)]
+    entry = {
+        "antecedent": [],
+        "consequent": [],
+        "robustness": {"kind": "guarded", "unless": {"pairs": pairs}},
+    }
+    ant = [{"disj": [{"atom": f"p{i}"}, {"atom": f"q{i}"}]} for i in range(10)]
+    return encode_query(
+        {
+            "id": "fast-pairs-limit",
+            "base": {"consequences": [entry]},
+            "antecedent": ant,
+            "consequent": [],
+        }
+    )
+
+
+def make_cut_compile_budget_query() -> bytes:
+    ant30 = [f"a{k}" for k in range(30)]
+    triples: list[list[str]] = []
+    for x in range(30, 60):
+        for y in range(x + 1, 60):
+            for z in range(y + 1, 60):
+                triples.append([f"a{x}", f"a{y}", f"a{z}"])
+                if len(triples) == 600:
+                    break
+            if len(triples) == 600:
+                break
+        if len(triples) == 600:
+            break
+    entries = [
+        {"antecedent": ant30, "consequent": triples[i], "weight": f"{601 - i}/601"}
+        for i in range(600)
+    ]
+    entries.append({"antecedent": ["a0"], "consequent": ["a0"], "weight": "1/601"})
+    return encode_query(
+        {
+            "id": "cut-compile-limit",
+            "base": {"consequences": entries},
+            "antecedent": [{"atom": "a0"}],
+            "consequent": [{"atom": "a0"}],
+            "degree": True,
+        }
+    )

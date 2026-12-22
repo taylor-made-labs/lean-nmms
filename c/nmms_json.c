@@ -426,7 +426,8 @@ static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
     nmms_arena_mark_t mark = nmms_arena_mark(a);
     nmms_str_t *keys = (nmms_str_t *)nmms_arena_calloc(a, obj->len, sizeof(nmms_str_t));
     if (keys == NULL) {
-        return -1;
+        nmms_arena_reset(a, mark);
+        return NMMS_ERR_OOM;
     }
     for (size_t i = 0; i < obj->len; i++) {
         keys[i] = obj->kvs[i].key;
@@ -446,17 +447,20 @@ static int check_obj_dups(nmms_arena_t *a, const nmms_json_t *obj) {
 static int check_ast_dups(nmms_arena_t *a, const nmms_json_t *j) {
     if (j->type == NMMS_J_ARR) {
         for (size_t i = 0; i < j->len; i++) {
-            if (check_ast_dups(a, j->items[i]) != 0) {
-                return -1;
+            int rc = check_ast_dups(a, j->items[i]);
+            if (rc != 0) {
+                return rc;
             }
         }
     } else if (j->type == NMMS_J_OBJ) {
-        if (check_obj_dups(a, j) != 0) {
-            return -1;
+        int rc = check_obj_dups(a, j);
+        if (rc != 0) {
+            return rc;
         }
         for (size_t i = 0; i < j->len; i++) {
-            if (check_ast_dups(a, j->kvs[i].val) != 0) {
-                return -1;
+            rc = check_ast_dups(a, j->kvs[i].val);
+            if (rc != 0) {
+                return rc;
             }
         }
     }
@@ -479,9 +483,11 @@ int nmms_json_parse(nmms_arena_t *a, const char *s, size_t len,
         jerr(&p, "expected end of input");
         return -1;
     }
-    if (check_ast_dups(a, root) != 0) {
+    int drc = check_ast_dups(a, root);
+    if (drc != 0) {
         snprintf(err, NMMS_ERR_CAP,
-                 a->oom ? "out of memory" : "a JSON object repeats a key");
+                 (drc == NMMS_ERR_OOM || a->oom) ? "out of memory"
+                                                 : "a JSON object repeats a key");
         return -1;
     }
     *out = root;
